@@ -53,5 +53,15 @@ class RunLogin(unittest.TestCase):
         self.assertFalse(client.AUTH_TOKEN_FILE.exists())
 
 
+class InstalledDashboard(unittest.TestCase):
+    def test_missing_ui_asset_never_fetches_from_the_network(self):
+        from pathlib import Path
+
+        self.assertFalse(Path(client.__file__).with_name("client.html").exists())
+        with mock.patch.object(client.requests, "get") as get:
+            self.assertIsNone(client._load_client_html_template())
+        get.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

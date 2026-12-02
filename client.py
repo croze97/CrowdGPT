@@ -6233,23 +6233,15 @@ def _valid_client_html(text):
     return "<html" in text[:500].lower() and all(p in text for p in ("__LOGO__", "__LOGO_DARK__", "__VERSION__"))
 
 def _load_client_html_template():
-    """client.html next to this file, downloaded first if missing; None (logged) when it can't be
-    loaded or lacks the placeholders the updater validates."""
+    """Load the installed UI. A missing asset requires repair from the release package."""
     html_path = Path(__file__).resolve().parent / "client.html"
-    tmp_html = html_path.with_name(html_path.name + ".new")
-
     try:
-        if not html_path.is_file():
-            response = requests.get(HTML_URL, timeout=20); response.raise_for_status(); downloaded_html = response.text
-            if not _valid_client_html(downloaded_html): raise ValueError("Downloaded client.html failed validation")
-            try: tmp_html.write_text(downloaded_html, encoding="utf-8"); os.replace(str(tmp_html), str(html_path))
-            finally:
-                try: tmp_html.unlink(missing_ok=True)
-                except OSError: pass
         html_template = html_path.read_text(encoding="utf-8")
-        if not _valid_client_html(html_template): raise ValueError("Local client.html is invalid")
-    except Exception as e:
-        log.error(f"Could not load/download {html_path}: {e}"); return None
+        if not _valid_client_html(html_template):
+            raise ValueError("Invalid client.html")
+    except (OSError, ValueError):
+        log.error("Could not load %s. Repair CrowdGPT from its release package.", html_path)
+        return None
     return html_template
 
 def _open_web_browser(args, url):
@@ -6394,7 +6386,11 @@ def run_gui(args):
     kwargs = {"js_api": api, "width": 1000, "height": 720, "min_size": (320, 240)}
 
     html_template = _load_client_html_template()
-    if html_template is None: return 4
+    if html_template is None:
+        webview.create_window("CrowdGPT needs repair",
+                              html="<h2>CrowdGPT needs repair</h2><p>Restore the client from its release package.</p>")
+        webview.start()
+        return 4
 
     html_out = render_client_html(html_template)
     window = _create_window_safe("CrowdGPT", html_out, kwargs); api.window = window
