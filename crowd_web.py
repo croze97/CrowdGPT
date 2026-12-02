@@ -172,7 +172,7 @@ _WEB_SHIM = (
 def render_web_html(html, opts):
     """client.html for a browser: html has its placeholders filled already; the bridge shim goes
     before the page's first script."""
-    shim = _WEB_SHIM % json.dumps(opts).replace("</", "<\\/")
+    shim = _WEB_SHIM % json.dumps({**opts, "finish_round": "finish_round" in WEB_API_METHODS}).replace("</", "<\\/")
     m = re.search(r"<script", html, re.IGNORECASE)
     at = m.start() if m else len(html)
     return html[:at] + shim + html[at:]
@@ -186,7 +186,7 @@ def _web_status(api, sink=None):
 
 # The Api methods client.html calls; nothing else on Api is reachable over HTTP.
 WEB_API_METHODS = frozenset({"get_backends", "set_gpu", "set_vram", "set_backend", "login",
-                             "register", "login_anon", "start", "stop", "logout"})
+                             "register", "login_anon", "start", "stop", "finish_round", "logout"})
 
 def _web_api_args(body, fn):
     """Positional args from a JSON array body, or None if it isn't one or doesn't fit fn's signature."""
@@ -468,6 +468,7 @@ class WebServer:
 WEB_STATE_GROUPS = {
     "login_success": "auth", "logged_out": "auth",
     "started": "train", "stopped": "train", "start_refused": "train",
+    "finishing": "train", "run_finished": "train",
     "overlay_show": "overlay", "overlay_hide": "overlay", "overlay_progress": "overlay_progress",
     "status": "status", "stats": "stats", "cal_stats": "stats", "model_preview": "preview",
     "backends": "backends", "vram": "vram", "gpus": "gpus", "meta": "meta",

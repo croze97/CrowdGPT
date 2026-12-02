@@ -716,10 +716,10 @@ class GuiLoop(unittest.TestCase):
 
     def setUp(self):
         self.token_file = Path(_TMP) / "auth_token.json"
-        self.token_file.write_text('{"token": "tok"}')
-        self.api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no saved-session files
+        self.token_file.write_text('{"token": "tok", "remember": true}')
+        self.api = client.Api()
         self.api.emit = self.events = _Events()
-        self.api.stop_event = threading.Event()
+        self.api.stop_event = _FastEvent()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
         self.api.selected_backend = "cpu"; self.api.vram_gb = 0.0
         self.api._check_updates_between_rounds = mock.MagicMock()
@@ -754,7 +754,7 @@ class GuiLoop(unittest.TestCase):
             self._run(client.run_single_round_wrapper)
 
     def _final_message(self):
-        return [l for l in self.events.logs() if l.startswith("⛔") and "Training stopped" in l]
+        return [data["reason"] for event, data in self.events.items if event == "run_finished"]
 
     def _assert_stopped_keeping_session(self, reason=None, update_check=False):
         self.assertFalse(self.sleep.expired(), "hit the test deadline instead of stopping")

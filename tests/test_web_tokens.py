@@ -49,7 +49,7 @@ class NoTokenInEvents(unittest.TestCase):
         self.api = self._api()
 
     def _api(self):
-        api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no files
+        api = client.Api()
         api._lp = 0.0
         api.stop_event, api.thread, api._activity_monitor = threading.Event(), None, None
         api.auth_token, api.username, api.server_url = None, None, "https://coord.example"

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import crowd_web as cw
-from test_coordinator_rejected import SERVER, _Events, _fast_sleep, client
+from test_coordinator_rejected import SERVER, _Events, _FastEvent, client
 
 
 def _args(**kw):
@@ -110,9 +110,9 @@ class RoundCap(unittest.TestCase):
     SAFETY = 6  # a regression fails instead of looping forever
 
     def setUp(self):
-        self.api = client.Api.__new__(client.Api)
+        self.api = client.Api()
         self.api.emit = self.events = _Events()
-        self.api.stop_event = threading.Event()
+        self.api.stop_event = _FastEvent()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
         self.api.selected_backend = "cpu"; self.api.vram_gb = 0.0
         self.api._check_updates_between_rounds = mock.MagicMock()
@@ -120,8 +120,6 @@ class RoundCap(unittest.TestCase):
                                 _gpu_preflight=mock.DEFAULT)
         self.patched = p.start(); self.addCleanup(p.stop)
         self.patched["_gpu_preflight"].return_value = True
-        p = mock.patch.object(client.time, "sleep", side_effect=_fast_sleep(self.api.stop_event))
-        p.start(); self.addCleanup(p.stop)
         self.rounds = 0
 
     def _run(self, fail=False):
@@ -137,7 +135,8 @@ class RoundCap(unittest.TestCase):
         self._run()
         self.assertEqual(self.rounds, 2)
         self.assertTrue(any("Reached 2 rounds" in line for line in self.events.logs()), self.events.logs())
-        self.assertEqual(self.events.items[-2], ("status", "idle"))
+        self.assertIn(("status", "idle"), self.events.items)
+        self.assertIsNone(self.api.thread)
 
     def test_failed_rounds_count_too(self):
         self.api.max_rounds = 2
@@ -147,6 +146,33 @@ class RoundCap(unittest.TestCase):
     def test_zero_means_no_cap(self):
         self._run()  # no max_rounds set: the class default applies
         self.assertEqual(self.rounds, self.SAFETY)
+
+    def test_finish_drains_upload_and_skips_next_attempt(self):
+        def attempt(_server, _token, stop, emit):
+            emit("round_assigned", {"round": 1})
+            self.api.finish_round()
+            self.assertFalse(stop.is_set())
+            return True
+
+        self.api.thread = mock.Mock()
+        with mock.patch.object(client, "run_single_round_wrapper", side_effect=attempt) as run, \
+             mock.patch.object(client, "_join_upload") as drain:
+            self.api._rs()
+        self.assertEqual(run.call_count, 1)
+        drain.assert_called_once_with()
+        self.assertIn(("finishing", {"assigned": False}), self.events.items)
+
+
+    def test_finish_while_waiting_does_not_start_a_new_assignment(self):
+        self.api.thread = mock.Mock()
+        self.api.finish_round()
+        self.assertTrue(self.api.stop_event.is_set())
+        with mock.patch.object(client, "run_single_round_wrapper") as run, \
+             mock.patch.object(client, "_join_upload") as drain:
+            self.api._rs()
+        run.assert_not_called()
+        drain.assert_called_once_with()
+        self.assertIn(("finishing", {"assigned": False}), self.events.items)
 
 
 class NoUpdate(unittest.TestCase):

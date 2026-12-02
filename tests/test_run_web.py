@@ -46,7 +46,7 @@ class _FakeApi:
         self.start = mock.MagicMock()
     def _add_sink(self, sink): self.sinks.append(sink)
     def emit(self, ev, data): self.events.append((ev, data))
-    def stop(self): self.calls.append(("api.stop",))
+    def _request_stop(self, reason): self.calls.append(("api.stop",))
 
 
 class _FakeServer:

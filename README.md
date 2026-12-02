@@ -140,6 +140,10 @@ crowdgpt --headless --rounds 5           # stop after 5 rounds
 
 To use the dashboard in a browser instead of the window, run `crowdgpt --web` (add `--no-browser` on a server, then open the printed address). See [Web UI](./DOCKER.md#5-web-ui) for the settings and remote access.
 
+Use **Stop** to interrupt training or **Finish round and stop** to finish the current assignment
+and upload. If no assignment has arrived, **Finish round and stop** waits for any upload already
+in progress and stops looking for work.
+
 Create an account without opening the desktop app:
 
 ```bash

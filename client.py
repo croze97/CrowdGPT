@@ -4513,9 +4513,10 @@ class UserActivityMonitor:
     Disable with CROWDGPT_ACTIVITY_PAUSE=0. Tunables: CROWDGPT_ACTIVITY_PAUSE_INTERVAL (seconds),
     CROWDGPT_ACTIVITY_PAUSE_CPU (%), CROWDGPT_ACTIVITY_PAUSE_RAM (GB), CROWDGPT_ACTIVITY_PAUSE_VRAM (GB).
     """
-    def __init__(self, stop_event, emit):
+    def __init__(self, stop_event, emit, on_pause=None):
         self.stop_event = stop_event
         self.emit = emit
+        self.on_pause = on_pause
         self.interval_s = _activity_env_float("CROWDGPT_ACTIVITY_PAUSE_INTERVAL", 6.0, 2.0)
         self.cpu_busy_pct = _activity_env_float("CROWDGPT_ACTIVITY_PAUSE_CPU", 98.0, 50.0)
         self.ram_floor_gb = _activity_env_float("CROWDGPT_ACTIVITY_PAUSE_RAM", 0.5, 0.25)
@@ -4551,13 +4552,12 @@ class UserActivityMonitor:
                 self._busy_streak += 1
                 if self._busy_streak >= self.samples_needed and not self._fired:
                     self._fired = True
-                    self.stop_event.set()
-                    try:
-                        self.emit('log', "🛑 Paused: another app is using the system (" + "; ".join(reasons) + "). Press Start to resume when you're done.")
-                    except Exception: pass
-                    try:
-                        self.emit('stopped', {})
-                    except Exception: pass
+                    detail = "Paused to free resources. " + ". ".join(reasons) + "."
+                    if self.on_pause is not None:
+                        self.on_pause(detail)
+                    else:
+                        self.stop_event.set()
+                        self.emit("log", detail)
             else:
                 self._busy_streak = 0
 
@@ -4626,6 +4626,7 @@ def run_single_round_wrapper(srv, at, se, emit):
             emit('log', f"⏳ Task {tid} is the one whose delta is still uploading; waiting for it to land before taking new work.")
             _wait_for_upload(se)
             return
+        emit("round_assigned", {"round": cr})
         hb.tid = tid; iw = ie = None
 
         # Fail fast if selected GPU has no matching kernels in installed PyTorch
@@ -5047,6 +5048,11 @@ class PywebviewSink:
 class Api:
     def __init__(self):
         self.window = None; self.stop_event = threading.Event(); self.thread = None; self._activity_monitor = None
+        self._run_lock = threading.RLock()
+        self._finish_round = threading.Event()
+        self._round_assigned = False
+        self._stop_reason = None
+        self._closing = False
         self.auth_token = None; self.username = None; self.server_url = DEFAULT_SERVER
         self._lp = 0.0
         self._ui_ready = threading.Event()
@@ -5208,23 +5214,53 @@ class Api:
             self._activity_monitor = None
 
     def start(self):
-        if self.thread and self.thread.is_alive():
-            if self.stop_event.is_set():
-                self.emit('log', "Previous run is still shutting down — press Start again in a moment."); self.emit('start_refused', {})
-            return
-        self._stop_activity_monitor()
-        self.stop_event.clear()
-        if _activity_pause_enabled():
-            self._activity_monitor = UserActivityMonitor(self.stop_event, self.emit)
-            self._activity_monitor.start()
-        self.thread = threading.Thread(target=self._rs, daemon=True)
-        self.thread.start()
-        self.emit('started', {})
+        with self._run_lock:
+            if self._closing:
+                return
+            if self.thread and self.thread.is_alive():
+                return
+            self.stop_event.clear()
+            self._finish_round.clear()
+            self._round_assigned = False
+            self._stop_reason = None
+            self.emit('started', {})
+            self.thread = threading.Thread(target=self._rs, daemon=True, name="crowdgpt-training")
+            self.thread.start()
+            if _activity_pause_enabled():
+                self._activity_monitor = UserActivityMonitor(self.stop_event, self.emit, self._request_stop)
+                self._activity_monitor.start()
 
     def stop(self):
-        self.stop_event.set()
-        self._stop_activity_monitor()
-        self.emit('stopped', {})
+        self._request_stop("Stopped at your request.")
+
+    def _request_stop(self, reason):
+        with self._run_lock:
+            if self.stop_event.is_set():
+                return
+            self._stop_reason = reason
+            self.stop_event.set()
+            self.emit('stopped', {"reason": reason})
+
+
+    def finish_round(self):
+        with self._run_lock:
+            if not (self.thread and self.thread.is_alive()):
+                self.emit("status", "idle")
+                return
+            if self.stop_event.is_set():
+                return
+            self._finish_round.set()
+            self.emit("finishing", {"assigned": self._round_assigned})
+            if not self._round_assigned:
+                self.stop_event.set()
+
+
+    def _round_event(self, ev, data):
+        if ev == "round_assigned":
+            with self._run_lock:
+                self._round_assigned = True
+        self.emit(ev, data)
+
     # ---- update consent ----
     def get_update_policy(self):
         self.emit('update_policy', {"mode": _update_mode(), "current": CLIENT_VERSION})
@@ -5262,8 +5298,7 @@ class Api:
         except Exception as e: log.warning(f"[ui] could not open browser: {e}")
 
     def logout(self):
-        self.stop_event.set()                                      # stops training after the current step; a new login can't start until it has ended
-        self._stop_activity_monitor()
+        self._request_stop("Signed out.")
         self.auth_token = None; self.username = None
         try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
         except Exception: pass
@@ -5277,49 +5312,74 @@ class Api:
         self.emit('log', f"Reached {self.max_rounds} rounds."); return True
 
     def _rs(self):
+        reason = "Training ended."
+        try:
+            reason = self._run_attempts() or reason
+        except Exception:
+            log.exception("Training run failed")
+            reason = "Training ended because of an unexpected error. See the log for details."
+        finally:
+            if self._finish_round.is_set():
+                self.emit("finishing", {"assigned": False})
+                _join_upload()
+            with self._run_lock:
+                self._stop_activity_monitor()
+                self._round_assigned = False
+                self.thread = None
+                self.emit('overlay_hide', {})
+                self.emit('status', 'idle')
+                self.emit('run_finished', {"reason": self._stop_reason or reason})
+                self.emit('log', self._stop_reason or reason)
+
+
+    def _run_attempts(self):
         start_tokenizer_loader()
         if _GUI_MODE and _HW_PROBE.get("data") is None:
             hw_probe(warm=True)
         try: _do_backend_setup(self.selected_backend, self.vram_gb, self.emit)
         except Exception as e:
-            self.emit('log', f"Error: {e}"); self.emit('status', 'idle'); return
+            return f"Backend setup failed. {e}"
         round_count = 0; fails = 0
-        while not self.stop_event.is_set():
+        while not self.stop_event.is_set() and not self._finish_round.is_set():
             if not _gpu_preflight(self.vram_gb, self.stop_event, self.emit): break
+            if self.stop_event.is_set() or self._finish_round.is_set(): break
             round_count += 1; apply_vram_override(self.vram_gb)
             self.emit('log', f"{'='*40}\nStarting Round Cycle #{round_count}\n{'='*40}")
-            try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self.emit)
+            try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self._round_event)
             except AuthRejected:
-                self.auth_token = None; self.emit('status', 'idle'); self.emit('log', "🔒 Session expired — please log in again.")
-                try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
-                except Exception: pass
-                self.emit('logged_out', {}); break
+                if self.auth_token:
+                    _clear_saved_token_if_matches({"Authorization": f"Bearer {self.auth_token}"})
+                self.auth_token = self.username = None
+                self.emit("logged_out", {"reason": "session_expired"})
+                return "Session expired. Please sign in again."
             except CoordinatorRejected as e:
                 if e.status == 426:
-                    self.emit('log', f"⛔ This client version is no longer accepted ({e}). Training stopped — checking for an update; if none installs, update the client and press Start again.")
-                    self._check_updates_between_rounds()       # installs and restarts if a signed update exists
-                else:                                          # 403: the reason may be temporary (e.g. a timed subnet block)
-                    self.emit('log', f"⛔ The coordinator refused to hand out work ({e}). Training stopped — press Start again once this is resolved.")
-                self.emit('status', 'idle'); return            # idle last: Start must not be re-enabled while the check runs
+                    self._check_updates_between_rounds()
+                    return f"The coordinator requires a newer client ({e})."
+                return f"The coordinator refused to hand out work ({e})."
             except ArchIncompatible as e:
-                self.emit('status', 'idle'); self.emit('log', f"⛔ Cannot train: {e}. Fix the PyTorch/GPU mismatch above, or pick a different GPU/backend, then press Start again."); break
-            except KeyboardInterrupt: self.stop_event.set(); break
+                return f"Cannot train on the selected GPU. {e}"
+            except KeyboardInterrupt:
+                return "Training was interrupted."
             except Exception as e:
                 import traceback; tb = traceback.format_exc()
                 for ln in tb.splitlines()[-14:]: self.emit('log', ln)
                 self.emit('log', f"Round failed: {e}")
                 fails += 1
             else: fails = 0
-            if self.stop_event.is_set(): break
+            finally:
+                with self._run_lock:
+                    self._round_assigned = False
+            if self.stop_event.is_set() or self._finish_round.is_set(): break
             if self._round_cap_reached(round_count): break
             wait_s = 10 if not fails else min(10 * 2 ** (fails - 1), 300)     # back off on repeated failures: each retry re-downloads the weights
             self._check_updates_between_rounds(); self.emit('status', 'waiting')
             self.emit('log', f"✅ Round complete. Auto-relaunching next round in {wait_s}s..." if not fails
                       else f"⚠️ Round failed ({fails} in a row). Retrying in {wait_s}s...")
-            for _ in range(wait_s):
-                if self.stop_event.is_set(): break
-                time.sleep(1)
-        self.emit('status', 'idle'); self.emit('log', "👋 Training stopped by user.")
+            self.stop_event.wait(wait_s)
+        if self._finish_round.is_set():
+            return "Stopped after finishing the round and any pending upload."
+        return "Training ended."
 
 def _apply_gtk_icon_list():
     """GTK backend only: give the WM every real size so it never has to scale one big image."""
@@ -6289,8 +6349,9 @@ def run_web(args, stop_event=None):
     stop_event = stop_event or threading.Event()
     _install_stop_signal_handlers(stop_event)
     while not stop_event.wait(1.0): pass                       # a timeout keeps Ctrl+C responsive on Windows
-    api.stop()                                                   # compose allows 2 min: 90 s + 15 s + the server
-    if api.thread is not None: api.thread.join(timeout=90.0)
+    api._request_stop("Client service is shutting down.")         # compose allows 2 min: 90 s + 15 s + the server
+    worker = api.thread
+    if worker is not None: worker.join(timeout=90.0)
     _join_upload(timeout=15.0)
     server.stop()                                                # last, so browsers still see stopped/idle
     return 0
@@ -6399,6 +6460,41 @@ def run_gui(args):
     html_out = render_client_html(html_template)
     window = _create_window_safe("CrowdGPT", html_out, kwargs); api.window = window
     api._add_sink(PywebviewSink(window, api._ui_ready))
+    close_ready = threading.Event()
+
+    def drain():
+        api._request_stop("Closing the CrowdGPT window.")
+        with api._run_lock:
+            worker = api.thread
+        if worker is not None:
+            worker.join()
+        if _upload_active():
+            api.emit("finishing", {"assigned": False})
+        _join_upload()
+
+    def on_closing():
+        if close_ready.is_set():
+            return True
+        with api._run_lock:
+            if api._closing:
+                return False
+            api._closing = True
+            if api.thread is None and not _upload_active():
+                return True
+
+        def finish_close():
+            drain()
+            close_ready.set()
+            window.destroy()
+
+        threading.Thread(target=finish_close, daemon=True, name="crowdgpt-close").start()
+        return False
+
+    try:
+        window.events.closing += on_closing
+    except AttributeError:
+        pass    # older pywebview versions still drain below
+
     _start_ui_health_watchdog(window, lambda: html_out, api)
 
     def _on_loaded():
@@ -6437,6 +6533,8 @@ def run_gui(args):
         except Exception:
             icon_kwargs = {}
     webview.start(debug=False, **icon_kwargs)
+    if not close_ready.is_set() and (api.thread is not None or _upload_active()):
+        drain()
     return 0
 
 
