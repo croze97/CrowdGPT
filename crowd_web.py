@@ -236,8 +236,8 @@ def _add_events_route(app, sink, heartbeat):
         return StreamingResponse(stream(last_id), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 WEB_AUTH_COOKIE = "crowdgpt_web_token"
-_TOKEN_PAGE = (b"<!doctype html><meta charset=utf-8><title>CrowdGPT</title>"
-               b"<form method=get action=/><p>Web UI token: <input name=\"token\" type=password autofocus>"
+_TOKEN_PAGE = (b"<!doctype html><html lang=en><meta charset=utf-8><title>CrowdGPT</title>"
+               b"<form method=get action=/><p><label>Web UI token: <input name=\"token\" type=password autofocus></label>"
                b" <button>Open</button></p></form>"
                b"<p>Copy the <code>?token=</code> link from the client's log, the line starting with"
                b" <code>[web] open</code> (Docker: <code>docker logs crowdgpt</code>), or read the"
