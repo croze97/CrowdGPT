@@ -140,6 +140,9 @@ crowdgpt --headless --rounds 5           # stop after 5 rounds
 
 To use the dashboard in a browser instead of the window, run `crowdgpt --web` (add `--no-browser` on a server, then open the printed address). See [Web UI](./DOCKER.md#5-web-ui) for the settings and remote access.
 
+The dashboard's Activity panel shows the coordinator wait, attempt status, transfer progress,
+last accepted upload, and available resources. Transfers stay visible while the controls remain usable.
+
 Create an account without opening the desktop app:
 
 ```bash

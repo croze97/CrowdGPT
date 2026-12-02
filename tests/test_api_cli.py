@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import crowd_web as cw
-from test_coordinator_rejected import SERVER, _Events, _fast_sleep, client
+from test_coordinator_rejected import SERVER, _Events, _FastEvent, _fast_sleep, client
 
 
 def _args(**kw):
@@ -112,7 +112,7 @@ class RoundCap(unittest.TestCase):
     def setUp(self):
         self.api = client.Api.__new__(client.Api)
         self.api.emit = self.events = _Events()
-        self.api.stop_event = threading.Event()
+        self.api.stop_event = _FastEvent()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
         self.api.selected_backend = "cpu"; self.api.vram_gb = 0.0
         self.api._check_updates_between_rounds = mock.MagicMock()

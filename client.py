@@ -2454,6 +2454,53 @@ def _offload_placement_gain(device, backend_name, bs, sl, act_bytes):
     if (off[0], off[1]) <= (std[0], std[1]): return None
     return std, off
 
+def _cgroup_memory_headroom(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cgroup")):
+    """Find the tightest visible memory limit in the process's cgroup v2 hierarchy."""
+    current = root
+    try:
+        for line in membership.read_text().splitlines():
+            if line.startswith("0::"):
+                relative = Path(line[3:].lstrip("/"))
+                if ".." not in relative.parts and (root / relative).is_dir():
+                    current = root / relative
+                break
+    except OSError:
+        pass
+
+    available = None
+    for group in (current, *current.parents):
+        try:
+            limit = int((group / "memory.max").read_text().strip())
+            used = int((group / "memory.current").read_text().strip())
+        except (OSError, ValueError):
+            pass
+        else:
+            inactive = 0
+            try:
+                for line in (group / "memory.stat").read_text().splitlines():
+                    if line.startswith("inactive_file "):
+                        inactive = max(0, int(line.split()[1]))
+                        break
+            except (OSError, ValueError, IndexError):
+                pass
+            headroom = max(0, min(limit, limit - used + inactive))
+            available = headroom if available is None else min(available, headroom)
+        if group == root:
+            break
+    return available
+
+
+def _available_training_ram():
+    """Available host RAM, bounded by the cgroup's reclaimable headroom on Linux."""
+    import psutil
+
+    available = int(psutil.virtual_memory().available)
+    if not sys.platform.startswith("linux"):
+        return available
+    headroom = _cgroup_memory_headroom()
+    return available if headroom is None else min(available, headroom)
+
+
 def _optim_offload_ok(backend_name, device, optim_mode, emit=None):
     """Rung 0 is only used where it was validated: CUDA, fp32 AdamW, stock backprop."""
     if _optim_offload_mode() == "0": return False
@@ -2927,6 +2974,22 @@ def do_register(srv, u, email, p):
         return None, _register_error_code(r)
     except Exception: return None, "network"
 
+ROUND_UPLOAD_RESERVE_MIN = 3
+
+
+def _round_at_upload_cutoff(status):
+    try:
+        remaining_hours = float(status["max_round_hours"]) - float(status["round_elapsed_hours"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    # Allow for rounding when the coordinator reports decimal hours (3.6 microseconds).
+    return math.isfinite(remaining_hours) and remaining_hours <= ROUND_UPLOAD_RESERVE_MIN / 60 + 1e-9
+
+
+def _emit_wait(emit, detail, seconds):
+    emit("wait", {"detail": detail, "retry_at": time.time() + seconds})
+
+
 class HeartbeatManager:
     def __init__(self, srv, h, cr, se, emit):
         self.srv = srv; self.h = h; self.cr = cr
@@ -2941,6 +3004,13 @@ class HeartbeatManager:
     def start(self): self._t.start()
     def stop(self): self.shutdown.set()
     def should_stop(self): return self.stop_training.is_set()
+    def _end_round(self, reason):
+        with self._lock:
+            if self._closed or self._handed_over or self.stop_training.is_set():
+                return
+            self.stop_training.set()
+        self.emit("round_note", reason)
+        self.emit("log", reason)
     def _reject(self, reason):
         """Heartbeat thread: record a refusal, unless the round was already closed (then the next round's
         wait_for_round reports it). A refusal after the hand-over is still recorded. Returns whether it was."""
@@ -2977,7 +3047,7 @@ class HeartbeatManager:
                 if not isinstance(hj, dict): hj = {}
                 blocked = hj.get("status") == "blocked"
                 if tid and hj.get("task") == "gone":
-                    self.emit('log', f"Task {tid} no longer exists on the server (restarted or pool closed). Stopping."); self.stop_training.set()
+                    self._end_round(f"The coordinator closed task {tid}.")
                 if blocked:
                     # Record the block at once: the reason lookup below may fail or hang, and until the refusal is
                     # recorded commit() would still hand this round's delta to the uploader.
@@ -2997,9 +3067,10 @@ class HeartbeatManager:
                     return
                 if r.status_code == 200:
                     st = r.json()
-                    if st.get("current_round", self.cr) != self.cr: self.emit('log', "Next round. Stopping."); self.stop_training.set()
-                    rm = (st.get("max_round_hours", 2) - st.get("round_elapsed_hours", 0)) * 60
-                    if rm <= 3: self.emit('log', f"ULTIMATUM: {rm:.0f} min left!"); self.stop_training.set()
+                    if st.get("current_round", self.cr) != self.cr:
+                        self._end_round(f"The coordinator moved on from round {self.cr}.")
+                    elif _round_at_upload_cutoff(st):
+                        self._end_round(f"Round {self.cr} reached the {ROUND_UPLOAD_RESERVE_MIN}-minute upload cutoff.")
             except KeyboardInterrupt:
                 return  # Stop requested: _get_with_failover raises this once se is set
             except Exception: pass
@@ -3008,6 +3079,7 @@ class HeartbeatManager:
 def wait_for_round(srv, h, se, emit):
     overlay_on = False
     last_error = None
+    last_wait = None
     next_error_log = 0.0
     def show_wait():
         nonlocal overlay_on
@@ -3023,16 +3095,20 @@ def wait_for_round(srv, h, se, emit):
                 last_error = None
                 st = r.json()
                 if st.get("is_aggregating"):
-                    emit('status', 'waiting'); show_wait()
-                    for _ in range(30):
-                        if se.is_set(): hide(); return None
-                        time.sleep(1)
-                    continue
-                if not st.get("in_cooldown", False): hide(); return st
+                    reason = "The coordinator is aggregating the previous round."
+                elif st.get("in_cooldown"):
+                    reason = "The coordinator is between rounds."
+                else:
+                    hide()
+                    emit("wait", {})
+                    return st
                 emit('status', 'waiting'); show_wait()
-                for _ in range(30):
-                    if se.is_set(): hide(); return None
-                    time.sleep(1)
+                if reason != last_wait:
+                    emit("log", reason)
+                    last_wait = reason
+                _emit_wait(emit, reason, 30)
+                if se.wait(30):
+                    break
             elif r.status_code == 403:
                 detail = _http_detail(r); hide()
                 emit('log', f"⛔ coordinator refused the round status request (403): {detail or 'forbidden'}")
@@ -3047,7 +3123,8 @@ def wait_for_round(srv, h, se, emit):
                     emit('log', msg + " — retrying in 10s")
                     next_error_log = now + 30
                 last_error = key
-                time.sleep(10)
+                _emit_wait(emit, f"Coordinator status request returned HTTP {r.status_code}.", 10)
+                se.wait(10)
         except CoordinatorRejected: raise
         except Exception as exc:
             now = time.time()
@@ -3057,7 +3134,8 @@ def wait_for_round(srv, h, se, emit):
                 emit('log', f"[wait] coordinator status request failed: {detail} — retrying in 10s")
                 next_error_log = now + 30
             last_error = key
-            time.sleep(10)
+            _emit_wait(emit, "Coordinator status request failed.", 10)
+            se.wait(10)
     hide(); return None
 
 def _auth_really_rejected(srv, h, emit=None):
@@ -3076,8 +3154,60 @@ def _auth_really_rejected(srv, h, emit=None):
         if i < 2: time.sleep(3)
     return True
 
+
+def _pool_identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value) else None
+
+
+def _pool_count(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}", value):
+        return int(value)
+    return None
+
+
+def _pool_wait_message(response, payload=None):
+    if payload is None:
+        try: payload = response.json()
+        except ValueError: payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    pool = _pool_identifier(payload.get("poolId")) or _pool_identifier(response.headers.get("X-Pool-Id"))
+    fill = _pool_count(payload.get("poolFill"))
+    if fill is None: fill = _pool_count(response.headers.get("X-Pool-Fill"))
+    target = _pool_count(payload.get("poolSize")) or _pool_count(response.headers.get("X-Pool-Size"))
+    if fill is None:
+        return _http_detail(response) or "Waiting for available work"
+    count = f"{fill} of {target}" if target else f"{fill} waiting"
+    return f"Pool assembly update: {pool}: {count}" if pool else f"Pool matchmaking: {count}"
+
+
+def _record_pool_id(metadata, headers):
+    pool = _pool_identifier(headers.get("X-Pool-Id"))
+    if pool and isinstance(metadata, dict) and "poolId" not in metadata:
+        metadata["poolId"] = pool
+    return metadata
+
+
+def _log_pool_assignment(metadata, emit):
+    shard = metadata.get("shardConfig")
+    cohort = metadata.get("crossCheck")
+    shard = shard if isinstance(shard, dict) else {}
+    cohort = cohort if isinstance(cohort, dict) else {}
+    pool = _pool_identifier(metadata.get("poolId")) or _pool_identifier(shard.get("shardId"))
+    if not pool: return
+    members = _pool_count(cohort.get("cohortSize")) or _pool_count(shard.get("total"))
+    if members:
+        emit("wait", {"detail": f"Pool {pool} ready ({members}/{members})."})
+        emit('log', f"Pool assembly update: {pool}: {members} of {members} (ready)")
+    autocast = _pool_identifier(cohort.get("targetAutocast")) or "unknown"
+    steps = _pool_count(cohort.get("targetLocalSteps"))
+    emit('log', f"Pool placement update: {pool}, autocast: {autocast}, steps: {steps if steps is not None else 'unknown'}")
+
+
 def fetch_task_metadata(srv, h, se, emit, hb=None):
     bad_4xx = 0
+    last_wait = None
     while not se.is_set() and (not hb or not hb.should_stop()):
         try:
             r = _get_with_failover(srv, "/fl/task?format=bf16&skip_weights=true",
@@ -3100,13 +3230,10 @@ def fetch_task_metadata(srv, h, se, emit, hb=None):
                 emit('log', f"⬆️ update required by the coordinator: {detail or 'install a newer client'}")
                 raise CoordinatorRejected(f"update required: HTTP 426{' — ' + detail if detail else ''}", status=426)
             if r.headers.get("X-Status") == "wait":
-                pool_fill = r.headers.get("X-Pool-Fill"); pool_size_hdr = r.headers.get("X-Pool-Size")
-                if pool_fill:
-                    msg = f"⏳ Pool matchmaking {pool_fill}"
-                    if pool_size_hdr: msg += f"/{pool_size_hdr}"
-                    emit('log', msg + " (waiting for peers)")
-                else:
-                    emit('log', f"⏳ {_http_detail(r) or 'waiting for available work'}")
+                message = _pool_wait_message(r)
+                _emit_wait(emit, message, 10)
+                if message != last_wait:
+                    emit('log', message); last_wait = message
                 try: r.close()
                 except Exception: pass
                 for _ in range(10):
@@ -3119,21 +3246,23 @@ def fetch_task_metadata(srv, h, se, emit, hb=None):
                 if "json" in ct:
                     md = r.json()
                     if md.get("status") == "wait":
-                        fill = md.get("poolFill"); total = md.get("poolSize")
-                        if fill and total: emit('log', f"⏳ Pool matchmaking {fill}/{total} (waiting for peers)")
-                        elif md.get("message"): emit('log', f"⏳ {md.get('message')}")
+                        message = _pool_wait_message(r, md)
+                        _emit_wait(emit, message, 10)
+                        if message != last_wait:
+                            emit('log', message); last_wait = message
                         for _ in range(10):
                             if se.is_set() or (hb and hb.should_stop()): return None
                             time.sleep(1)
                         continue
-                    return md
+                    return _record_pool_id(md, r.headers)
                 raw = r.content
                 if len(raw) >= 4:
                     ml = struct.unpack('<I', raw[:4])[0]
-                    if len(raw) >= 4 + ml: return json.loads(raw[4:4 + ml].decode())
+                    if len(raw) >= 4 + ml: return _record_pool_id(json.loads(raw[4:4 + ml]), r.headers)
                 raise RuntimeError("Invalid task metadata response")
             if r.status_code in (429, 503, 504):
                 detail = _http_detail(r)
+                _emit_wait(emit, f"Task request returned HTTP {r.status_code}.", 10)
                 emit('log', f"[wait] /fl/task HTTP {r.status_code}{': ' + detail if detail else ''} — retrying in 10s")
                 time.sleep(10); continue
             if 400 <= r.status_code < 500:
@@ -3232,6 +3361,7 @@ def _load_safetensors_flat(path, expected_numel, label="weights"):
     return t
 
 def fetch_task(srv, h, prec, se, emit, hb=None):
+    last_wait = None
     while not se.is_set() and (not hb or not hb.should_stop()):
         try:
             emit('status', 'downloading')
@@ -3264,13 +3394,11 @@ def fetch_task(srv, h, prec, se, emit, hb=None):
                 emit('log', f"[wait] /fl/task HTTP {r.status_code}" + (f": {detail}" if detail else "") + " — retrying in 10s")
                 time.sleep(10); continue
             if r.headers.get("X-Status") == "wait":
-                pool_fill = r.headers.get("X-Pool-Fill")
-                pool_size_hdr = r.headers.get("X-Pool-Size")
+                message = _pool_wait_message(r)
+                _emit_wait(emit, message, 10)
                 r.close(); emit('overlay_hide', {})
-                if pool_fill:
-                    msg = f"⏳ Pool matchmaking {pool_fill}"
-                    if pool_size_hdr: msg += f"/{pool_size_hdr}"
-                    emit('log', msg + " (waiting for peers)")
+                if message != last_wait:
+                    emit('log', message); last_wait = message
                 for _ in range(10):
                     if se.is_set() or (hb and hb.should_stop()): return None, None
                     time.sleep(1)
@@ -3307,7 +3435,7 @@ def fetch_task(srv, h, prec, se, emit, hb=None):
             emit('log', f"/fl/task inline: metadata OK, weights={len(wb):,} bytes")
             if len(wb) < EXPECTED_WEIGHT_BYTES:
                 emit('log', f"⚠️ inline truncated at {len(wb):,}; retrying"); time.sleep(10); continue
-            return md, wb
+            return _record_pool_id(md, r.headers), wb
         except (AuthRejected, CoordinatorRejected):
             raise
         except KeyboardInterrupt:
@@ -4357,14 +4485,21 @@ def _wait_for_upload(se, emit=None, poll=0.5, hb=None):
         time.sleep(poll)
     return True
 
-def _bg_emit(emit):
+def _bg_emit(emit, identity, result):
     """The uploader must not touch the live training UI: no overlay, no status changes."""
     def _e(ev, *a, **k):
-        if ev in ('overlay_show', 'overlay_progress', 'overlay_hide', 'status'): return
+        if ev == "overlay_progress":
+            emit("upload", {**identity, **a[0], "state": "uploading"})
+            return
+        if ev == "upload_result":
+            result.update(a[0])
+            return
+        if ev in ("overlay_show", "overlay_hide", "status"):
+            return
         return emit(ev, *a, **k)
     return _e
 
-def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=None, timing=None):
+def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=None, timing=None, round_number=None):
     global _upload_thread, _inflight_task_id
     # Only one upload at a time: if the previous one is still running, hold this (already written) delta until it is done.
     # The previous upload itself is never cancelled here. A refusal (hb) before the hand-over discards this delta.
@@ -4377,12 +4512,16 @@ def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=
         return False
     with _upload_lock:
         _tid_up = (meta or {}).get("taskId")
+        identity = {"round": round_number, "task_id": _tid_up, "total": delta_size}
+
         def _run():
             global _upload_timing, _inflight_task_id
             ok = False
             _upload_timing = timing
+            result = {"state": "failed"}
             try:
-                ok = _upload_delta_file(srv, h, delta_path, delta_size, meta, _bg_emit(emit), _UPLOAD_ABORT)
+                emit("upload", {**identity, "state": "uploading"})
+                ok = _upload_delta_file(srv, h, delta_path, delta_size, meta, _bg_emit(emit, identity, result), _UPLOAD_ABORT)
             except BaseException as e:
                 try: emit('log', f"Upload failed: {e}")
                 except Exception: pass
@@ -4392,6 +4531,10 @@ def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=
                 _upload_timing = None
                 if _inflight_task_id == _tid_up: _inflight_task_id = None
                 if timing is not None: timing.finish(ok=ok, error=None if ok else "upload_failed")
+                outcome = {**identity, **result}
+                emit("upload", outcome)
+                if result["state"] == "accepted":
+                    emit("last_accepted", outcome)
         _inflight_task_id = _tid_up
         _upload_thread = threading.Thread(target=_run, daemon=True, name="crowdgpt-upload")
         _upload_thread.start()
@@ -4445,12 +4588,20 @@ def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
         if r is not None and r.status_code == 200:
             try: j = r.json()
             except Exception: j = {}
-            if j.get("duplicate"): emit("log", f"⏭️ Not counted by server ({j.get('reason','duplicate')})")
+            if isinstance(j, dict) and j.get("duplicate"):
+                reason = str(j.get("reason", "duplicate"))
+                emit("log", f"⏭️ Not counted by server ({reason})")
+                emit("upload_result", {"state": "duplicate", "detail": reason})
             else:
                 emit("log", "✅ Submitted successfully!")
                 accepted = True
+                if isinstance(j, dict) and j.get("status") == "success":
+                    emit("upload_result", {"state": "accepted", "done": delta_size})
+                else:
+                    emit("upload_result", {"state": "unconfirmed"})
         elif r is not None:
             code = r.status_code; detail = _http_detail(r)
+            emit("upload_result", {"state": "rejected", "detail": f"HTTP {code}: {detail}".rstrip(": ")})
             if code == 401:
                 if _auth_really_rejected(srv, h, emit):
                     _clear_saved_token_if_matches(h)
@@ -4607,6 +4758,7 @@ def run_single_round_wrapper(srv, at, se, emit):
     if not rs:
         timing.finish(ok=False, error="no_round")
         return
+    emit("round_note", "")
     cr = rs["current_round"]; timing.set_round(cr)
     timing.phase("queue", time.monotonic() - round_started)
     hb = HeartbeatManager(srv, h, cr, se, emit); hb.start()
@@ -4626,6 +4778,8 @@ def run_single_round_wrapper(srv, at, se, emit):
             emit('log', f"⏳ Task {tid} is the one whose delta is still uploading; waiting for it to land before taking new work.")
             _wait_for_upload(se)
             return
+        emit("round_assigned", {"round": cr})
+        _log_pool_assignment(md, emit)
         hb.tid = tid; iw = ie = None
 
         # Fail fast if selected GPU has no matching kernels in installed PyTorch
@@ -4648,7 +4802,9 @@ def run_single_round_wrapper(srv, at, se, emit):
             emit('log', "Downloading weights from coordinator...")
             md, wb = fetch_task(srv, h, "bf16", se, emit, hb=hb)
             if md is None: return
+            previous_task = tid
             tid, gs, sl, cohort_mode, cc_seed, cc_steps, cc_bs, cc_accum, cc_autocast, cc_optim = _parse_task_meta(md, emit)
+            if tid and tid != previous_task: _log_pool_assignment(md, emit)
             hb.tid = tid
             if not tid: emit('log', "Coordinator task metadata missing taskId."); return
             bbl = EXPECTED_MODEL_SIZE * 2; ebl = EXPECTED_ENGRAM_SIZE * 2
@@ -4938,15 +5094,17 @@ def run_single_round_wrapper(srv, at, se, emit):
         finally: iw = None; model = None; del si, sv, pl, _block; _clear_accel_cache(train_device); _trim_heap()
         
         upload_size_mb = delta_size / (1024 * 1024); meta = {"taskId": tid, "loss": fl, "localSteps": micro_step, "tokensProcessed": tt, "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": has_engram, "engramSparseCount": engram_sparse_count, "deltaCodec": _codec, **_base_meta, **submit_extra}
-        timing_handoff = _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=hb, timing=timing)   # discards the delta if refused
+        timing_handoff = _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=hb, timing=timing, round_number=cr)
         uck.clear()
         threading.Thread(target=prefetch_latest_hf_weights, args=(se, emit), daemon=True).start()
         if not timing_handoff:
             timing.finish(ok=False, error="upload_not_started")
+        return timing_handoff
     except BaseException as e:
         exc_type = type(e); exc_text = f"{type(e).__name__}: {e}"[:200] if isinstance(e, Exception) else ""; raise
     finally:
         rejected = hb.close(); model = ob = oe = x = y = lo = iw = ie = iew = ds = ladder = None
+        emit("overlay_hide", {})
         _clear_accel_cache(train_device)
         try: prune_hf_cache()
         except Exception: pass
@@ -5001,11 +5159,24 @@ def _gpu_preflight(vram_gb, se, emit):
             time.sleep(1)
     return False
 
+def _resource_state(device=None, backend=None, budget=None):
+    name = str(device) if device is not None else None
+    if getattr(device, "type", None) == "cuda":
+        try: name = torch.cuda.get_device_name(device)
+        except (RuntimeError, ValueError): pass
+    try:
+        ram = round(_available_training_ram() / 1024**3, 1)
+    except (OSError, ImportError):
+        ram = None
+    return {"backend": backend, "device": name, "budget": budget, "ram": ram}
+
+
 def _do_backend_setup(selected_backend, vram_gb, emit):
     global train_device, train_backend
     train_device, train_backend = detect_training_backend(selected_backend)
     emit('meta', {'backend': train_backend}); emit('log', f"Backend: {train_backend} ({train_device})")
     auto_detect_vram_budget(); memory_config["auto_gb"] = memory_config["ram_gb"]; apply_vram_override(vram_gb)
+    emit('resources', _resource_state(train_device, train_backend, memory_config["ram_gb"]))
     emit('log', f"Placement budget: {memory_config['ram_gb']:.2f} GB"); install_hard_vram_cap(train_device, SAFETY_MARGIN_GB)
     if train_backend == "ROCM":
         prof = _rocm_profile()
@@ -5129,6 +5300,8 @@ class Api:
         self.emit('backends', {'available': cached or {"cpu": True},
                                'current': self.selected_backend, 'probing': probing})
         self.emit('vram', {'current': self.vram_gb})
+        if not self.thread or not self.thread.is_alive():
+            self.emit("resources", _resource_state())
         gpus = _BACKEND_CACHE.get("gpus") or []
         saved = _load_saved_gpu_idx()
         if not gpus:
@@ -5276,6 +5449,14 @@ class Api:
         if not self.max_rounds or round_count < self.max_rounds: return False
         self.emit('log', f"Reached {self.max_rounds} rounds."); return True
 
+    def _activity_event(self, ev, data):
+        if ev in ("status", "stats", "cal_stats"):
+            now = time.monotonic()
+            if now - getattr(self, "_resource_update", 0.0) >= 5:
+                self._resource_update = now
+                self.emit("resources", _resource_state(train_device, train_backend, memory_config.get("ram_gb")))
+        self.emit(ev, data)
+
     def _rs(self):
         start_tokenizer_loader()
         if _GUI_MODE and _HW_PROBE.get("data") is None:
@@ -5287,8 +5468,10 @@ class Api:
         while not self.stop_event.is_set():
             if not _gpu_preflight(self.vram_gb, self.stop_event, self.emit): break
             round_count += 1; apply_vram_override(self.vram_gb)
-            self.emit('log', f"{'='*40}\nStarting Round Cycle #{round_count}\n{'='*40}")
-            try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self.emit)
+            self.emit("attempt", {"number": round_count, "state": "working"})
+            self.emit("log", f"Starting round attempt {round_count}.")
+            try:
+                queued = run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self._activity_event)
             except AuthRejected:
                 self.auth_token = None; self.emit('status', 'idle'); self.emit('log', "🔒 Session expired — please log in again.")
                 try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
@@ -5308,17 +5491,20 @@ class Api:
                 import traceback; tb = traceback.format_exc()
                 for ln in tb.splitlines()[-14:]: self.emit('log', ln)
                 self.emit('log', f"Round failed: {e}")
+                self.emit("round_note", f"Round attempt failed. {e}")
+                self.emit("attempt", {"number": round_count, "state": "failed"})
                 fails += 1
-            else: fails = 0
+            else:
+                fails = 0
+                self.emit("attempt", {"number": round_count, "state": "queued" if queued else "ended"})
+            self.emit("wait", {})
             if self.stop_event.is_set(): break
             if self._round_cap_reached(round_count): break
-            wait_s = 10 if not fails else min(10 * 2 ** (fails - 1), 300)     # back off on repeated failures: each retry re-downloads the weights
+            wait_s = min(10 * 2 ** min(max(0, fails - 1), 5), 300)     # back off on repeated failures: each retry re-downloads the weights
             self._check_updates_between_rounds(); self.emit('status', 'waiting')
-            self.emit('log', f"✅ Round complete. Auto-relaunching next round in {wait_s}s..." if not fails
-                      else f"⚠️ Round failed ({fails} in a row). Retrying in {wait_s}s...")
-            for _ in range(wait_s):
-                if self.stop_event.is_set(): break
-                time.sleep(1)
+            _emit_wait(self.emit, "Waiting to retry." if fails else "Waiting to check for the next assignment.", wait_s)
+            self.stop_event.wait(wait_s)
+        self.emit("wait", {})
         self.emit('status', 'idle'); self.emit('log', "👋 Training stopped by user.")
 
 def _apply_gtk_icon_list():

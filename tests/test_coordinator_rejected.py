@@ -342,7 +342,7 @@ class FetchRaisesOnRefusal(unittest.TestCase):
 
 class WaitForRound(unittest.TestCase):
     def setUp(self):
-        self.se = threading.Event()
+        self.se = _FastEvent()
         p = mock.patch.object(client.time, "sleep", side_effect=_fast_sleep(self.se)); p.start(); self.addCleanup(p.stop)
         p = mock.patch.object(client, "_clear_saved_token_if_matches"); self.clear_token = p.start(); self.addCleanup(p.stop)
 
@@ -368,6 +368,7 @@ class WaitForRound(unittest.TestCase):
         names = emit.names()
         self.assertIn("overlay_show", names)
         self.assertGreater(names.index("overlay_hide"), names.index("overlay_show"))
+        self.assertIn("wait", names)
 
     def test_network_errors_429_and_5xx_still_retried(self):
         seq = [ConnectionError("down"), _response(429), _response(500), _response(502), _response(503),
@@ -416,6 +417,23 @@ class Heartbeat(unittest.TestCase):
         hb = self._hb({"/fl/heartbeat": _response(200, {"status": "ok", "task": "active"}), "/fl/round_status": _response(200, ROUND_OK)}, tid="t1")
         self.assertFalse(hb.should_stop()); self.assertIsNone(hb.rejected)
 
+    def test_stops_active_round_at_upload_cutoff(self):
+        for maximum, elapsed in ((2.0, 1.95), (3.0, 2.95), (0.20, 0.15), ("0.20", "0.15")):
+            with self.subTest(maximum=maximum, elapsed=elapsed):
+                status = {**ROUND_OK, "max_round_hours": maximum, "round_elapsed_hours": elapsed}
+                hb = self._hb({"/fl/heartbeat": _response(200, {"status": "ok"}),
+                               "/fl/round_status": _response(200, status)})
+                self.assertTrue(hb.should_stop())
+                self.assertIsNone(hb.rejected)
+                self.assertIn(("round_note", "Round 1 reached the 3-minute upload cutoff."), self.emit.items)
+
+    def test_keeps_training_when_more_than_three_minutes_remain(self):
+        status = {**ROUND_OK, "max_round_hours": 0.20, "round_elapsed_hours": 0.149999}
+        hb = self._hb({"/fl/heartbeat": _response(200, {"status": "ok"}),
+                       "/fl/round_status": _response(200, status)})
+        self.assertFalse(hb.should_stop())
+        self.assertNotIn("round_note", self.emit.names())
+
     def test_task_gone_still_stops_without_rejection(self):
         hb = self._hb({"/fl/heartbeat": _response(200, {"status": "ok", "task": "gone"}), "/fl/round_status": _response(200, ROUND_OK)}, tid="t1")
         self.assertTrue(hb.should_stop()); self.assertIsNone(hb.rejected)
@@ -423,6 +441,7 @@ class Heartbeat(unittest.TestCase):
     def test_non_json_heartbeat_still_checks_round(self):
         hb = self._hb({"/fl/heartbeat": _response(200, json_error=True), "/fl/round_status": _response(200, {**ROUND_OK, "current_round": 2})})
         self.assertTrue(hb.should_stop()); self.assertIsNone(hb.rejected)
+        self.assertIn(("round_note", "The coordinator moved on from round 1."), self.emit.items)
 
 
 class HeartbeatRoundClose(unittest.TestCase):
@@ -719,7 +738,7 @@ class GuiLoop(unittest.TestCase):
         self.token_file.write_text('{"token": "tok"}')
         self.api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no saved-session files
         self.api.emit = self.events = _Events()
-        self.api.stop_event = threading.Event()
+        self.api.stop_event = _FastEvent()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
         self.api.selected_backend = "cpu"; self.api.vram_gb = 0.0
         self.api._check_updates_between_rounds = mock.MagicMock()
@@ -841,7 +860,46 @@ class GuiLoop(unittest.TestCase):
     def test_successful_round_relaunches(self):
         self._run(lambda *a, **k: None)
         self.assertEqual(self.rounds, self.MAX_ROUNDS)
-        self.assertTrue(any("Round complete" in l for l in self.events.logs()))
+        self.assertIn(("attempt", {"number": 1, "state": "ended"}), self.events.items)
+
+
+class PoolActivity(unittest.TestCase):
+    def test_reports_pool_and_retry_from_headers_or_body(self):
+        headers = {"X-Pool-Id": "pool-a", "X-Pool-Fill": "0", "X-Pool-Size": "8"}
+        response = _response(202, headers=headers)
+        self.assertEqual(client._pool_wait_message(response), "Pool assembly update: pool-a: 0 of 8")
+        self.assertEqual(client._pool_wait_message(response, {"poolId": "pool-b", "poolFill": 2, "poolSize": 4}),
+                         "Pool assembly update: pool-b: 2 of 4")
+
+    def test_progress_is_emitted_without_interrupting_the_training_view(self):
+        emit = _Events()
+        outcome = {}
+        progress = client._bg_emit(emit, {"round": 3, "total": 10}, outcome)
+        progress("overlay_show", {})
+        progress("overlay_progress", {"done": 2, "total": 10})
+        progress("upload_result", {"state": "accepted"})
+        self.assertEqual(emit.items, [("upload", {"round": 3, "done": 2, "total": 10, "state": "uploading"})])
+        self.assertEqual(outcome, {"state": "accepted"})
+
+
+class ResourceActivity(unittest.TestCase):
+    def test_reports_cgroup_headroom_instead_of_host_memory(self):
+        gib = 1024 ** 3
+        psutil = types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(available=16 * gib))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            membership = root / "membership"
+            membership.write_text("0::/training\n")
+            group = root / "training"
+            group.mkdir()
+            (group / "memory.max").write_text(str(3 * gib))
+            (group / "memory.current").write_text(str(5 * gib // 4))
+            (group / "memory.stat").write_text(f"inactive_file {gib // 4}\n")
+            headroom = client._cgroup_memory_headroom
+            with mock.patch.dict(sys.modules, {"psutil": psutil}), \
+                 mock.patch.object(client.sys, "platform", "linux"), \
+                 mock.patch.object(client, "_cgroup_memory_headroom", side_effect=lambda: headroom(root, membership)):
+                self.assertEqual(client._resource_state()["ram"], 2.0)
 
 
 class Cli(unittest.TestCase):

@@ -1,5 +1,6 @@
 <!DOCTYPE html>
-<html><head><meta charset="UTF-8">
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" id="favicon" href="data:,">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
@@ -8,21 +9,20 @@ body.dark{color-scheme:dark;--bg:#1a1a1e;--bg-soft:#242428;--bg-softer:#2e2e33;-
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100%;width:100%}
 body{background:var(--bg);color:var(--text);font-family:var(--sans);display:flex;flex-direction:column;overflow:hidden;font-size:14px;line-height:1.5}
-header{flex:0 0 auto;height:54px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 clamp(12px,2vw,20px);gap:10px}
+header{flex:0 0 auto;min-height:54px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:8px clamp(12px,2vw,20px);gap:8px}
 .logo{display:flex;align-items:center;gap:9px;min-width:0}
 .logo-img{height:22px;width:auto}
 .logo-fallback{width:24px;height:24px;border:1px solid var(--border-strong);display:none;place-items:center;font-size:13px;font-weight:600}
 .logo-text{font-size:15px;font-weight:600;white-space:nowrap}
 .logo-ver{font-family:var(--mono);font-size:10px;color:var(--text-muted);border:1px solid var(--border);padding:1px 5px;border-radius:3px}
-.header-right{display:flex;align-items:center;gap:8px}
+.header-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 #user-info{font-family:var(--mono);font-size:11px;color:var(--text-muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .theme-toggle{width:30px;height:30px;display:flex;align-items:center;justify-content:center;background:var(--bg-soft);color:var(--text);border:1px solid var(--border);border-radius:4px;cursor:pointer;font-size:14px;padding:0}
 .theme-toggle:hover{border-color:var(--border-strong)}
 .theme-toggle .icon-sun{display:none}
 body.dark .theme-toggle .icon-sun{display:inline}
 body.dark .theme-toggle .icon-moon{display:none}
-body:not(.dashboard-active) #backend-select,body:not(.dashboard-active) #vram-select,body:not(.dashboard-active) #gpu-select{display:none}
-.backend-select,.lang-select{font-family:var(--sans);font-size:12px;background-color:var(--bg-soft);color:var(--text);border:1px solid var(--border);padding:5px 8px;border-radius:4px;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
+.backend-select,.lang-select{font-family:var(--sans);font-size:12px;background-color:var(--bg-soft);color:var(--text);border:1px solid var(--border);padding:6px 8px;border-radius:4px;cursor:pointer;max-width:100%}
 .backend-select:hover,.lang-select:hover{border-color:var(--border-strong)}
 .backend-select:disabled{opacity:.5;cursor:not-allowed}
 body.dark .backend-select,body.dark .lang-select{background-color:var(--bg-soft)!important;color:var(--text)!important;border-color:var(--border-strong)!important}
@@ -57,10 +57,14 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .anon-hint{margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);text-align:center}
 .anon-hint a{color:var(--text-dim);cursor:pointer;text-decoration:none}
 .dash{display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0}
-.dash-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.dash-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.dash-head{position:sticky;top:0;z-index:2;background:var(--bg);padding:2px 0 5px}
+.dash-head .error-box{width:100%;margin-top:0}
+#view-dashboard{height:auto;min-height:100%}
+.dash-heading{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .dash-title{font-size:17px;font-weight:600}
 .status-badge{font-family:var(--mono);font-size:10px;padding:3px 10px;border-radius:100px;background:var(--accent-soft);color:var(--accent-dim);border:1px solid var(--accent-border)}
-.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,125px),1fr));gap:10px}
 .stat-card{background:var(--bg-soft);border:1px solid var(--border);padding:12px 14px;border-radius:var(--r);min-width:0}
 .stat-val{font-family:var(--mono);font-size:clamp(17px,2.4vw,22px);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .stat-val.accent{color:var(--accent-dim)}
@@ -71,10 +75,11 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .panel-head .pv{color:var(--text)}
 .progress-track{height:6px;background:var(--bg-softer);border:1px solid var(--border);border-radius:3px;overflow:hidden}
 .progress-fill{height:100%;width:0%;background:var(--accent);transition:width .4s ease}
-.dash-body{display:grid;grid-template-columns:1fr;gap:12px;flex:1 1 auto;min-height:0}
-@media(min-width:800px){.dash-body{grid-template-columns:1fr 1fr}}
-.col{display:flex;flex-direction:column;gap:12px;min-height:0}
-.panel-content{flex:1 1 auto;min-height:0;overflow-y:auto}
+#round-note{margin-top:6px;color:var(--text-dim);font-size:12px;overflow-wrap:anywhere}
+.dash-body{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+@media(min-width:800px){.dash-body{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.panel-content{flex:1 1 auto;max-height:230px;overflow-y:auto}
 .graph-container{position:relative;height:230px}
 #loss-graph{position:absolute;inset:0;width:100%;height:100%;display:block;transition:opacity .2s}
 #loss-graph.hidden-graph{opacity:0;pointer-events:none}
@@ -95,20 +100,21 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .pred-badge{font-weight:600}
 .good .pred-badge{color:var(--accent-dim)}
 .bad .pred-badge{color:var(--err)}
-.status-strip{font-family:var(--mono);font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 0}
-.ss-event{display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .controls{display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap}
-.overlay{position:fixed;inset:0;background:var(--overlay);display:flex;align-items:center;justify-content:center;z-index:50;opacity:0;pointer-events:none;transition:opacity .25s}
-.overlay.show{opacity:1;pointer-events:auto}
-.overlay-card{width:min(420px,88vw);background:var(--bg-soft);border:1px solid var(--border);border-radius:8px;padding:22px 24px}
-.overlay-title{font-size:15px;font-weight:600;margin-bottom:4px}
-.overlay-subtitle{font-size:12.5px;color:var(--text-muted);margin-bottom:14px;display:none}
-.overlay-subtitle.show{display:block}
-.overlay-bar{height:10px;background:var(--bg-softer);border:1px solid var(--border);border-radius:5px;overflow:hidden;position:relative}
-.overlay-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--accent-dim),var(--accent));transition:width .25s ease}
-.overlay-bar.indet .overlay-fill{width:35%;transition:none;animation:indet 1.15s ease-in-out infinite}
-@keyframes indet{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}
-.overlay-sub{margin-top:10px;font-family:var(--mono);font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;gap:8px}
+.activity{display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+.activity h2{font-size:14px;font-weight:600}
+.activity dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;font-size:12px}
+.activity dt,.transfer-hint{color:var(--text-muted)}
+.activity details{border-top:1px solid var(--border);padding-top:6px}
+.activity summary{cursor:pointer;color:var(--text-dim);padding:4px 0;font-size:12px;font-weight:600}
+.hardware-options{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px}
+.hardware-options label{display:flex;flex-direction:column;gap:4px;min-width:0;max-width:100%;font-size:12px;color:var(--text-dim)}
+.hardware-options select{max-width:min(100%,24rem)}
+.transfer{background:var(--bg-softer);border-radius:var(--r);padding:8px 10px;font-size:12px}
+.transfer progress{display:block;width:100%;height:8px;margin:6px 0;accent-color:var(--accent)}
+.events{list-style:none;max-height:8rem;overflow:auto;white-space:pre-wrap;font:11px/1.5 var(--mono);color:var(--text-dim)}
+.events li{padding:3px 0;border-bottom:1px solid var(--border)}
+.hardware-options [hidden],.transfer[hidden]{display:none}
 .upd-ov{position:fixed;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center;z-index:300}
 .upd-ov.show{display:flex}
 .upd-card{width:min(460px,92vw);background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:22px 22px 18px}
@@ -127,7 +133,8 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .motd-close{background:transparent;border:1px solid var(--border);color:var(--text-muted);cursor:pointer;font-size:12px;padding:4px 8px;border-radius:4px;font-family:var(--mono)}
 .motd-close:hover{color:var(--text);border-color:var(--border-strong)}
 .motd-text{font-size:13px;color:var(--text-dim);line-height:1.65;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow-y:auto}
-@media(max-width:520px){header{height:auto;flex-wrap:wrap;padding:8px 12px}#user-info{display:none}.controls button{flex:1}}
+@media(max-width:520px){#user-info{display:none}.controls{width:100%;justify-content:flex-start}.controls button{flex:1 1 auto;padding:8px}}
+@media(prefers-reduced-motion:reduce){.progress-fill,.pred-line,#loss-graph,.graph-empty{transition:none;animation:none}}
 .remember{display:flex;align-items:center;gap:7px;margin:2px 0 10px;font-size:12px;color:var(--text-dim);cursor:pointer;user-select:none}.remember input{width:auto;margin:0;cursor:pointer}
 #app-foot{display:none;flex:0 0 auto;padding:6px clamp(12px,2vw,20px);border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);font-family:var(--mono)}body.dashboard-active #app-foot{display:block}#app-foot a{color:var(--accent-dim);cursor:pointer;text-decoration:underline;margin-left:4px}
 .web-warn{background:var(--warn-soft);color:var(--warn);border-color:var(--warn-border)}[data-web-conn="retrying"] #web-conn,[data-web-conn="closed"] #web-closed{display:inline-block}.web-banner{flex:0 0 auto;padding:4px clamp(12px,2vw,20px);font-size:11px;font-family:var(--mono);text-align:center;color:var(--warn);background:var(--warn-soft);border-bottom:1px solid var(--border)}
@@ -155,13 +162,7 @@ button:disabled{opacity:.4;cursor:not-allowed}
     <span class="status-badge web-warn" id="web-closed" data-i18n="web_closed" hidden></span>
     <span class="status-badge web-warn" id="web-noauth" data-i18n="web_noauth" hidden></span>
     <span id="user-info"></span>
-    <select class="backend-select" id="backend-select" disabled></select>
-    <select class="backend-select" id="vram-select" title="Max VRAM to use. Lower = less VRAM, more streaming from RAM (slower). Applies from the next round.">
-      <option value="0">VRAM: Auto</option><option value="3">VRAM ≤ 3 GB</option><option value="4">VRAM ≤ 4 GB</option><option value="5">VRAM ≤ 5 GB</option><option value="6">VRAM ≤ 6 GB</option><option value="8">VRAM ≤ 8 GB</option><option value="10">VRAM ≤ 10 GB</option><option value="12">VRAM ≤ 12 GB</option>
-    </select>
-    <!-- v2.1 GPU SELECTOR -->
-    <select class="backend-select" id="gpu-select" title="GPU to use for training. Multiple GPUs detected; applies from the next round." style="display:none;"></select>
-    <select class="lang-select" id="lang-select">
+    <select class="lang-select" id="lang-select" aria-label="Language">
       <option value="en">🇬🇧 English</option>
       <option value="fr">🇫🇷 Français</option>
       <option value="es">🇪🇸 Español</option>
@@ -205,8 +206,14 @@ button:disabled{opacity:.4;cursor:not-allowed}
   <div id="view-dashboard" class="view">
     <div class="dash">
       <div class="dash-head">
-        <span class="dash-title" data-i18n="dash_title"></span>
-        <span class="status-badge" id="status-indicator"></span>
+        <div class="dash-heading">
+          <h1 class="dash-title" data-i18n="dash_title"></h1>
+          <span class="status-badge" id="status-indicator" role="status"></span>
+        </div>
+        <div class="controls">
+          <button id="btn-start" class="btn-primary" data-i18n="start"></button>
+          <button id="btn-stop" class="btn-danger" data-i18n="stop" disabled></button>
+        </div>
       </div>
       <div class="stats-grid">
         <div class="stat-card"><div class="stat-val accent" id="stat-loss">—</div><div class="stat-lbl" data-i18n="loss"></div></div>
@@ -216,7 +223,40 @@ button:disabled{opacity:.4;cursor:not-allowed}
       <div class="panel">
         <div class="panel-head"><span><span data-i18n="round"></span> <span class="pv" id="stat-round">—</span> · <span data-i18n="step"></span> <span class="pv" id="stat-step-cur">0</span>/<span class="pv" id="stat-step-tot">0</span></span><span class="pv" id="progress-text">0%</span></div>
         <div class="progress-track"><div class="progress-fill" id="progress-bar"></div></div>
+        <p id="round-note" role="status" hidden></p>
       </div>
+      <section class="panel activity" aria-labelledby="activity-title">
+        <h2 id="activity-title" data-i18n="activity"></h2>
+        <div class="transfer" id="transfer" hidden>
+          <strong id="transfer-title"></strong>
+          <progress id="transfer-progress" aria-labelledby="transfer-title"></progress>
+          <span class="transfer-hint" id="transfer-detail"></span>
+        </div>
+        <dl>
+          <dt data-i18n="coordinator"></dt><dd id="wait-info">—</dd>
+          <dt data-i18n="attempt"></dt><dd id="attempt-info">—</dd>
+          <dt data-i18n="submission"></dt><dd id="upload-info">—</dd>
+          <dt data-i18n="last_accepted"></dt><dd id="last-accepted-info">—</dd>
+          <dt data-i18n="device"></dt><dd id="device-info">—</dd>
+          <dt data-i18n="memory"></dt><dd id="memory-info">—</dd>
+        </dl>
+        <details>
+          <summary data-i18n="hardware_settings"></summary>
+          <div class="hardware-options">
+            <label><span data-i18n="backend"></span><select class="backend-select" id="backend-select" disabled></select></label>
+            <label><span data-i18n="vram_cap"></span>
+              <select class="backend-select" id="vram-select">
+                <option value="0">Auto</option><option value="3">3 GiB</option><option value="4">4 GiB</option><option value="5">5 GiB</option><option value="6">6 GiB</option><option value="8">8 GiB</option><option value="10">10 GiB</option><option value="12">12 GiB</option>
+              </select>
+            </label>
+            <label id="gpu-choice" hidden><span>GPU</span><select class="backend-select" id="gpu-select"></select></label>
+          </div>
+        </details>
+        <details>
+          <summary data-i18n="recent_events"></summary>
+          <ol class="events" id="activity-log"></ol>
+        </details>
+      </section>
       <div class="dash-body">
         <div class="col"><div class="panel flex">
           <div class="panel-head"><span data-i18n="loss_history"></span><span class="pv" id="graph-last"></span></div>
@@ -227,21 +267,10 @@ button:disabled{opacity:.4;cursor:not-allowed}
           <div class="panel-content"><div id="model-preview" class="pred-lines"><div class="preview-empty" data-i18n="waiting_preview"></div></div></div>
         </div></div>
       </div>
-      <div class="status-strip"><span class="ss-event" id="status-event"></span></div>
-      <div class="controls">
-        <button id="btn-start" class="btn-primary" data-i18n="start"></button>
-        <button id="btn-stop" class="btn-danger" data-i18n="stop" disabled></button>
-      </div>
     </div>
   </div>
 </main>
 <footer id="app-foot"></footer>
-<div class="overlay" id="overlay"><div class="overlay-card">
-  <div class="overlay-title" id="overlay-title"></div>
-  <div class="overlay-subtitle" id="overlay-subtitle"></div>
-  <div class="overlay-bar" id="overlay-bar"><div class="overlay-fill" id="overlay-fill"></div></div>
-  <div class="overlay-sub"><span id="overlay-pct"></span><span id="overlay-mb"></span></div>
-</div></div>
 <div class="upd-ov" id="upd-overlay"><div class="upd-card">
   <h3 id="upd-title"></h3><p id="upd-sub"></p>
   <div id="upd-choices">
@@ -284,6 +313,16 @@ es:{upd_rec:"Recomendado",upd_title:"Actualizaciones automáticas",upd_sub:"Elig
 de:{upd_rec:"Empfohlen",upd_title:"Automatische Updates",upd_sub:"Wähle, wie CrowdGPT neue Versionen erhält. Du kannst das später über den Link Update-Einstellungen unten ändern.",upd_a:"Nie aktualisieren",upd_a_d:"Du behältst diese Version, aber das Netzwerk kann Arbeit ablehnen, wenn es sich ändert. Nicht empfohlen.",upd_b:"Zuerst fragen",upd_b_d:"Du bekommst einen Hinweis mit Link zu den Änderungen auf GitHub und wählst Aktualisieren oder Später.",upd_c:"Automatisch aktualisieren",upd_c_d:"Immer die neueste Version. Signierte Updates werden geprüft und zwischen den Runden installiert.",upd_avail_title:"Update verfügbar",upd_avail_body:"Version {v} ist verfügbar (du hast {c}).",upd_view:"Auf GitHub ansehen",upd_now:"Jetzt aktualisieren",upd_later:"Später",upd_settings:"Update-Einstellungen",upd_close:"Schließen",upd_cur:"Aktuelle Wahl",login_pre:"Anmelden bei ",login_sub:"Willkommen zurück.",register_title_pre:"Tritt ",register_sub:"Erstelle dein Konto.",server_url:"Serveradresse",username:"Benutzername",password:"Passwort",email:"E-Mail",login_btn:"Anmelden",register_btn:"Konto erstellen",no_account:"Kein Konto?",register_link:"Erstellen",have_account:"Bereits registriert?",login_link:"Anmelden",anon_preface:"Anonym bleiben?",anon_link:"Anonym fortfahren",dash_title:"Training",loss:"Verlust",tokens_sec:"Tokens/Sek",time_left:"Rest",round:"Runde",step:"Schritt",loss_history:"Verlauf",waiting_data:"Warte…",model_thoughts:"Vorhersagen",waiting_preview:"Warte…",idle:"Bereit",training:"Training…",waiting:"Warten…",uploading:"Upload…",downloading:"Herunterladen…",preparing:"Vorbereitung…",calibrating:"Kalibrierung…",dl_weights:"Gewichte werden geladen…",wait_coord:"Warte auf Koordinator…",wait_coord_sub:"Kann ein paar Minuten dauern.",start:"Training starten",stop:"Stopp",err_invalid_credentials:"Ungültig.",err_username_taken:"Benutzername vergeben.",err_email_taken:"E-Mail bereits registriert.",err_weak_password:"Passwort ≥6 Zeichen.",err_invalid_input:"Eingabe prüfen.",err_login_failed:"Anmeldung fehlgeschlagen.",err_register_failed:"Registrierung fehlgeschlagen.",err_network:"Server nicht erreichbar.",motd_title:"Systemmeldung",close:"Schließen",remember:"Angemeldet bleiben",not_user:"Nicht {u}?",logout:"Abmelden",anon_session:"Anonymes Training.",login_instead:"Anmelden",web_retrying:"Getrennt, neuer Versuch…",web_closed:"Getrennt, Seite neu laden",web_noauth:"Ohne Authentifizierung",web_http:"Unverschlüsselte HTTP-Verbindung.",look_btn:"Aussehen anpassen",look_title:"Aussehen anpassen",look_sub:"Füge ein Theme ein, das ein beliebiger KI-Chat geschrieben hat. Kopiere den Prompt, ersetze ___ durch deinen Wunsch, füge die Antwort der KI hier ein und klicke auf Anwenden.",look_apply:"Anwenden",look_reset:"Zurücksetzen",look_copy:"Prompt für deine KI kopieren",look_copied:"Prompt kopiert. Füge ihn in deinen KI-Chat ein.",look_dropped:"{n} Zeile(n) ignoriert: nur die aufgeführten CSS-Variablen sind erlaubt.",fav_label:"Tab-Symbol",fav_choose:"Bild wählen…",fav_clear:"Standardsymbol",fav_bad_file:"Nutze ein PNG-, JPEG- oder WebP-Bild unter 2 MB."},
 tr:{upd_rec:"Önerilen",upd_title:"Otomatik güncellemeler",upd_sub:"CrowdGPT'nin yeni sürümleri nasıl alacağını seçin. Bunu sonra alttaki Güncelleme ayarları bağlantısından değiştirebilirsiniz.",upd_a:"Hiç güncelleme",upd_a_d:"Bu sürümü korursunuz, ancak ağ değişirse işiniz reddedilebilir. Önerilmez.",upd_b:"Önce bana sor",upd_b_d:"GitHub'daki değişikliklere bağlantı içeren bir bildirim alırsınız, sonra Güncelle veya Sonra seçersiniz.",upd_c:"Otomatik güncelle",upd_c_d:"Her zaman en son sürüm. İmzalı güncellemeler doğrulanır ve turlar arasında kurulur.",upd_avail_title:"Güncelleme mevcut",upd_avail_body:"{v} sürümü mevcut (sizde {c} var).",upd_view:"GitHub'da gör",upd_now:"Şimdi güncelle",upd_later:"Sonra",upd_settings:"Güncelleme ayarları",upd_close:"Kapat",upd_cur:"Mevcut seçim",login_pre:"Giriş yap: ",login_sub:"Sürüye hoş geldin.",register_title_pre:"Katıl: ",register_sub:"Hesabını oluştur.",server_url:"Sunucu",username:"Kullanıcı adı",password:"Şifre",email:"E-posta",login_btn:"Giriş yap",register_btn:"Hesap oluştur",no_account:"Hesap yok mu?",register_link:"Oluştur",have_account:"Kayıtlı mısın?",login_link:"Giriş yap",anon_preface:"Anonim kal?",anon_link:"Anonim devam et",dash_title:"Eğitim",loss:"Kayıp",tokens_sec:"Token/sn",time_left:"Kalan",round:"Tur",step:"Adım",loss_history:"Geçmiş",waiting_data:"Bekleniyor…",model_thoughts:"Tahminler",waiting_preview:"Bekleniyor…",idle:"Boşta",training:"Eğitiliyor…",waiting:"Bekleniyor…",uploading:"Yükleniyor…",downloading:"İndiriliyor…",preparing:"Hazırlanıyor…",calibrating:"Kalibre ediliyor…",dl_weights:"Ağırlıklar yükleniyor…",wait_coord:"Koordinatör bekleniyor…",wait_coord_sub:"Birkaç dakika sürebilir.",start:"Eğitimi başlat",stop:"Durdur",err_invalid_credentials:"Geçersiz.",err_username_taken:"Kullanıcı adı alınmış.",err_email_taken:"E-posta kayıtlı.",err_weak_password:"Şifre ≥6 karakter.",err_invalid_input:"Girdiyi kontrol et.",err_login_failed:"Giriş başarısız.",err_register_failed:"Kayıt başarısız.",err_network:"Sunucuya ulaşılamıyor.",motd_title:"Sistem Uyarısı",close:"Kapat",remember:"Beni hatırla",not_user:"{u} değil misin?",logout:"Çıkış yap",anon_session:"Anonim eğitim.",login_instead:"Giriş yap",web_retrying:"Bağlantı koptu, yeniden deneniyor…",web_closed:"Bağlantı koptu, sayfayı yenileyin",web_noauth:"Kimlik doğrulama yok",web_http:"Şifrelenmemiş HTTP bağlantısı.",look_btn:"Görünümü özelleştir",look_title:"Görünümü özelleştir",look_sub:"Herhangi bir yapay zekâ sohbetinin yazdığı temayı yapıştırın. İstemi kopyalayın, ___ yerine isteğinizi yazın, yanıtı buraya yapıştırıp Uygula'ya basın.",look_apply:"Uygula",look_reset:"Varsayılana dön",look_copy:"Yapay zekâ için istemi kopyala",look_copied:"İstem kopyalandı. Yapay zekâ sohbetinize yapıştırın.",look_dropped:"{n} satır yok sayıldı: yalnızca listelenen CSS değişkenlerine izin verilir.",fav_label:"Sekme simgesi",fav_choose:"Görsel seç…",fav_clear:"Varsayılan simge",fav_bad_file:"2 MB'tan küçük bir PNG, JPEG veya WebP görseli kullanın."}
 };
+Object.assign(I18N.en, {
+    activity:"Activity", coordinator:"Coordinator", attempt:"Attempt", submission:"Submission",
+    last_accepted:"Last accepted", device:"Device", memory:"Memory",
+    hardware_settings:"Hardware settings", backend:"Backend", vram_cap:"VRAM placement cap", recent_events:"Recent events",
+    retry_in:"Next check in {s}s", attempt_working:"In progress", attempt_queued:"Upload queued",
+    attempt_ended:"Ended without upload", attempt_failed:"Failed", upload_uploading:"Uploading",
+    upload_accepted:"Accepted", upload_duplicate:"Already received", upload_rejected:"Rejected",
+    upload_failed:"Failed", ram_available:"{n} GiB RAM available", gpu_budget:"{n} GiB placement budget",
+    upload_unconfirmed:"Unconfirmed"
+});
 let lang='en',statusKey='idle';
 const lossHistory=[];const MAXP=80;
 function t(k){return (I18N[lang]&&I18N[lang][k])||I18N.en[k]||k}
@@ -295,7 +334,9 @@ function faviconState(status,step,target){const busy=['waiting','uploading','dow
 function drawFavicon(ctx,size,state,col,glyph){const c=size/2,w=size*.14,r=c-w/2,top=-Math.PI/2;ctx.clearRect(0,0,size,size);ctx.beginPath();ctx.arc(c,c,c,0,Math.PI*2);ctx.fillStyle=col.bg;ctx.fill();if(state.ring!=='none'){ctx.lineWidth=w;ctx.lineCap='round';ctx.beginPath();ctx.arc(c,c,r,0,Math.PI*2);ctx.strokeStyle=col.track;ctx.stroke();if(state.frac>0){ctx.beginPath();ctx.arc(c,c,r,top,top+Math.PI*2*state.frac);ctx.strokeStyle=state.ring==='accent'?col.accent:col.muted;ctx.stroke()}}if(glyph&&typeof glyph==='object'){const ir=state.ring==='none'?c:r-w/2;ctx.save();ctx.beginPath();ctx.arc(c,c,ir,0,Math.PI*2);ctx.clip();ctx.drawImage(glyph,c-ir,c-ir,ir*2,ir*2);ctx.restore();return}ctx.fillStyle=col.text;ctx.font='600 '+Math.round(size*(state.ring==='none'?.6:.42))+'px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(glyph,c,c+size*.03)}
 function sanitizeGlyph(text){const s=String(text||'').replace(/[\u0000-\u001f\u007f]/g,'').trim();if(!s)return '';const g=(typeof Intl!=='undefined'&&Intl.Segmenter)?Array.from(new Intl.Segmenter().segment(s),x=>x.segment):Array.from(s);return /\p{Extended_Pictographic}/u.test(g[0])?g[0]:g.slice(0,2).join('').trim()}
 function parseFaviconPref(raw){let p;try{p=JSON.parse(raw)}catch(e){return null}if(!p||typeof p!=='object')return null;if(p.type==='emoji'){const v=sanitizeGlyph(p.value);return v?{type:'emoji',value:v}:null}if(p.type==='image'&&typeof p.value==='string'&&p.value.length<=20000&&/^data:image\/png;base64,[A-Za-z0-9+\/]+=*$/.test(p.value))return {type:'image',value:p.value};return null}
-function applyT(){document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.getAttribute('data-i18n')));document.getElementById('status-indicator').textContent=t(statusKey);const lb=document.getElementById('btn-look');if(lb){lb.title=t('look_btn');lb.setAttribute('aria-label',t('look_btn'))}if(window.renderFoot)renderFoot()}
+const $ = id => document.getElementById(id);
+let waitInfo = {}, activeTransfer = null, uploadInfo = null, lastAccepted = null, resources = null, attemptInfo = null;
+function applyT(){document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.getAttribute('data-i18n')));document.getElementById('status-indicator').textContent=t(statusKey);const lb=document.getElementById('btn-look');if(lb){lb.title=t('look_btn');lb.setAttribute('aria-label',t('look_btn'))}if(window.renderFoot)renderFoot();renderActivity()}
 document.getElementById('lang-select').addEventListener('change',e=>{lang=e.target.value;applyT();try{_updText();renderFoot()}catch(_){}});
 function showAuthScreen(name){document.querySelectorAll('.auth-screen').forEach(s=>s.classList.remove('active'));document.getElementById('screen-'+name).classList.add('active');document.getElementById('login-error').classList.remove('show');document.getElementById('reg-error').classList.remove('show')}
 document.getElementById('go-to-register').addEventListener('click',e=>{e.preventDefault();showAuthScreen('register')});
@@ -330,25 +371,95 @@ document.getElementById('btn-stop').addEventListener('click',()=>{
 });
 function showLoginError(code){const el=document.getElementById('login-error');el.textContent=t(code);el.classList.add('show');document.getElementById('btn-login').disabled=false}
 function showRegError(code){const el=document.getElementById('reg-error');el.textContent=t(code);el.classList.add('show');document.getElementById('btn-register').disabled=false}
-function mb(b){return (b/1048576).toFixed(1)}
-function overlayShow(d){document.getElementById('overlay').classList.add('show');document.getElementById('overlay-title').textContent=t(d.title_key);const s=document.getElementById('overlay-subtitle');if(d.subtitle_key){s.textContent=t(d.subtitle_key);s.classList.add('show')}else{s.classList.remove('show')}const b=document.getElementById('overlay-bar');b.classList.toggle('indet',!!d.indeterminate);document.getElementById('overlay-fill').style.width=d.indeterminate?'':'0%'}
-function overlayHide(){document.getElementById('overlay').classList.remove('show')}
+function mb(bytes) { return (bytes / 1048576).toFixed(1) }
+function renderWait() {
+    const {detail, retry_at} = waitInfo;
+    const seconds = retry_at ? Math.max(0, Math.ceil(retry_at - Date.now() / 1000)) : 0;
+    const retry = retry_at ? t('retry_in').replace('{s}', seconds) : '';
+    const text = [detail, retry].filter(Boolean).join(' ') || '—';
+    if ($('wait-info').textContent !== text) $('wait-info').textContent = text;
+}
+setInterval(renderWait, 1000);
+
+function renderActivity() {
+    renderWait();
+    const transfer = $('transfer');
+    transfer.hidden = !activeTransfer;
+    if (activeTransfer) {
+        const {title_key, subtitle_key, done, total} = activeTransfer;
+        $('transfer-title').textContent = t(title_key);
+        const bar = $('transfer-progress');
+        if (total > 0) {
+            bar.max = total;
+            bar.value = Math.min(done, total);
+            $('transfer-detail').textContent = `${mb(done)} / ${mb(total)} MiB`;
+        } else {
+            bar.removeAttribute('value');
+            $('transfer-detail').textContent = subtitle_key ? t(subtitle_key) : '';
+        }
+    }
+    $('attempt-info').textContent = attemptInfo ? `#${attemptInfo.number} · ${t('attempt_' + attemptInfo.state)}` : '—';
+    $('upload-info').textContent = uploadInfo ? formatUpload(uploadInfo) : '—';
+    $('last-accepted-info').textContent = lastAccepted ? formatUpload(lastAccepted) : '—';
+    $('device-info').textContent = [resources?.backend, resources?.device].filter(Boolean).join(' · ') || '—';
+    const budget = resources?.budget == null ? '' : t('gpu_budget').replace('{n}', resources.budget);
+    const ram = resources?.ram == null ? '' : t('ram_available').replace('{n}', resources.ram);
+    $('memory-info').textContent = [budget, ram].filter(Boolean).join(' · ') || '—';
+}
+function formatUpload(data) {
+    const round = data.round != null ? t('round') + ' ' + data.round : '';
+    const size = data.total ? (data.done != null ? mb(data.done) + ' / ' : '') + mb(data.total) + ' MiB' : '';
+    return [round, t('upload_' + data.state), size, data.detail].filter(Boolean).join(' · ');
+}
+function appendLog(message) {
+    const log = $('activity-log');
+    const item = document.createElement('li');
+    item.textContent = message.trim();
+    if (!item.textContent) return;
+    log.prepend(item);
+    if (log.children.length > 50) log.lastElementChild.remove();
+}
+function overlayShow(data) {
+    activeTransfer = {...data};
+    renderActivity();
+}
+function overlayHide() {
+    activeTransfer = null;
+    renderActivity();
+}
 function drawGraph(){const c=document.getElementById('loss-graph');if(!c)return;const empty=document.getElementById('graph-empty');if(lossHistory.length<2){c.classList.add('hidden-graph');if(empty)empty.classList.remove('hidden-empty');return}c.classList.remove('hidden-graph');if(empty)empty.classList.add('hidden-empty');const rect=c.getBoundingClientRect();const W=rect.width,H=rect.height;if(W<10||H<10){requestAnimationFrame(drawGraph);return}const ctx=c.getContext('2d');const dpr=window.devicePixelRatio||1;c.width=Math.round(W*dpr);c.height=Math.round(H*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);const data=lossHistory.slice(-MAXP);const mn=Math.min(...data),mx=Math.max(...data),range=(mx-mn)||1;const pad=6,pH=H-pad*2,pW=W-pad*2,st=pW/(data.length-1);const cs=getComputedStyle(document.body),accent=cs.getPropertyValue('--accent').trim();ctx.strokeStyle=cs.getPropertyValue('--grid').trim();for(let g=1;g<4;g++){const y=pad+pH*g/4;ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(pad+pW,y);ctx.stroke()}const pt=i=>[pad+i*st,pad+pH-(data[i]-mn)/range*pH];ctx.beginPath();data.forEach((v,i)=>{const[x,y]=pt(i);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.lineTo(pad+pW,pad+pH);ctx.lineTo(pad,pad+pH);ctx.closePath();const gr=ctx.createLinearGradient(0,0,0,H);ctx.fillStyle=accent;const a0=ctx.fillStyle;gr.addColorStop(0,accent);gr.addColorStop(1,a0[0]==='#'?a0+'00':'transparent');ctx.fillStyle=gr;ctx.globalAlpha=.18;ctx.fill();ctx.globalAlpha=1;ctx.beginPath();data.forEach((v,i)=>{const[x,y]=pt(i);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.strokeStyle=accent;ctx.lineWidth=1.5;ctx.stroke()}
+function roundNote(text) {
+    const note = document.getElementById('round-note');
+    note.textContent = text || '';
+    note.hidden = !text;
+}
 window.handleEvent=function(ev,data){
+    if (ev === 'logged_out') roundNote('');
+    if (ev === 'round_note') {
+        roundNote(data);
+        return;
+    }
 if(ev==='login_success'){document.getElementById('view-login').classList.remove('active');document.getElementById('view-dashboard').classList.add('active');document.body.classList.add('dashboard-active');document.getElementById('user-info').textContent=data.username;window._user=data.username;_trainState='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;renderFoot();document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;requestAnimationFrame(drawGraph)}
 else if(ev==='login_error'){const code=data.code||'err_invalid_credentials';const map={invalid_credentials:'err_invalid_credentials',login_failed:'err_login_failed',username_taken:'err_username_taken',email_taken:'err_email_taken',weak_password:'err_weak_password',invalid_input:'err_invalid_input',register_failed:'err_register_failed',network:'err_network'};const tk=map[code]||'err_login_failed';const loginActive=document.getElementById('screen-login').classList.contains('active');if(loginActive)showLoginError(tk);else showRegError(tk)}
 else if(ev==='started'){_trainState='starting';document.getElementById('btn-start').disabled=true;document.getElementById('btn-stop').disabled=false}
 else if(ev==='stopped'){_trainState='stopping';document.getElementById('btn-stop').disabled=true}
 else if(ev==='start_refused'){_trainState='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true}
-else if(ev==='logged_out'){document.getElementById('view-dashboard').classList.remove('active');document.getElementById('view-login').classList.add('active');document.body.classList.remove('dashboard-active');document.getElementById('user-info').textContent='';window._user=null;renderFoot();_trainState='idle';statusKey='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;lossHistory.length=0;['stat-loss','stat-tps','stat-time','stat-round'].forEach(i=>document.getElementById(i).textContent='—');['stat-step-cur','stat-step-tot'].forEach(i=>document.getElementById(i).textContent='0');document.getElementById('progress-bar').style.width='0%';document.getElementById('progress-text').textContent='0%';document.getElementById('graph-last').textContent='';document.getElementById('status-event').textContent='';overlayHide();document.getElementById('login-pass').value='';document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;showAuthScreen('login');applyT();requestAnimationFrame(drawGraph)}
-else if(ev==='log'){document.getElementById('status-event').textContent=data}
+else if(ev==='logged_out'){document.getElementById('view-dashboard').classList.remove('active');document.getElementById('view-login').classList.add('active');document.body.classList.remove('dashboard-active');document.getElementById('user-info').textContent='';window._user=null;renderFoot();_trainState='idle';statusKey='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;lossHistory.length=0;['stat-loss','stat-tps','stat-time','stat-round'].forEach(i=>document.getElementById(i).textContent='—');['stat-step-cur','stat-step-tot'].forEach(i=>document.getElementById(i).textContent='0');document.getElementById('progress-bar').style.width='0%';document.getElementById('progress-text').textContent='0%';document.getElementById('graph-last').textContent='';overlayHide();document.getElementById('login-pass').value='';document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;showAuthScreen('login');applyT();requestAnimationFrame(drawGraph);waitInfo={};attemptInfo=uploadInfo=lastAccepted=null;
+$('activity-log').replaceChildren();overlayHide()}
+else if(ev==='log')appendLog(data)
+else if(ev==='wait'){waitInfo=data;renderWait()}
+else if(ev==='round_assigned')$('stat-round').textContent=data.round
+else if(ev==='attempt'){attemptInfo=data;renderActivity()}
+else if(ev==='resources'){resources=data;renderActivity()}
+else if(ev==='upload'){uploadInfo=data;renderActivity()}
+else if(ev==='last_accepted'){lastAccepted=data;renderActivity()}
 else if(ev==='backends'){const sel=document.getElementById('backend-select');sel.innerHTML='';window._currentBackend=data.current;const order=[{key:'cuda',label:'CUDA (NVIDIA)'},{key:'rocm',label:'ROCm (AMD)'},{key:'mps',label:'MPS (Apple)'},{key:'xpu',label:'XPU (Intel)'},{key:'directml',label:'DirectML (Windows)'},{key:'cpu',label:'CPU'}];order.forEach(bk=>{const opt=document.createElement('option');opt.value=bk.key;opt.textContent=bk.label;opt.disabled=!data.available[bk.key];if(bk.key===data.current)opt.selected=true;sel.appendChild(opt)});sel.disabled=false}
 else if(ev==='vram'){const vs=document.getElementById('vram-select');if(vs){const vv=String(Math.round(data.current||0));vs.value=[...vs.options].some(o=>o.value===vv)?vv:'0'}}
-else if(ev==='gpus'){const sel=document.getElementById('gpu-select');if(!sel)return;const gpus=(data&&data.list)||[];if(gpus.length<=1){sel.style.display='none';return}sel.style.display='';sel.innerHTML='';gpus.forEach(g=>{const opt=document.createElement('option');opt.value=String(g.idx);const warn=g.arch_ok?'':'⚠️ ';opt.textContent=`${warn}GPU ${g.idx}: ${g.name} (${g.vram_gb} GB)`;if(g.idx===data.current)opt.selected=true;if(!g.arch_ok)opt.style.color='var(--warn)';sel.appendChild(opt)})}
+else if(ev==='gpus'){const sel=document.getElementById('gpu-select');if(!sel)return;const gpus=(data&&data.list)||[];$('gpu-choice').hidden=gpus.length<=1;if(gpus.length<=1)return;sel.innerHTML='';gpus.forEach(g=>{const opt=document.createElement('option');opt.value=String(g.idx);const warn=g.arch_ok?'':'⚠️ ';opt.textContent=`${warn}GPU ${g.idx}: ${g.name} (${g.vram_gb} GB)`;if(g.idx===data.current)opt.selected=true;if(!g.arch_ok)opt.style.color='var(--warn)';sel.appendChild(opt)})}
 else if(ev==='update_policy'){_updMode=data.mode;if(data.mode==='pending')updShowPolicy();renderFoot()}
 else if(ev==='update_available'){_updAvail=data;updShowAvail()}
 else if(ev==='overlay_show'){overlayShow(data)}
-else if(ev==='overlay_progress'){const bar=document.getElementById('overlay-bar');if(data.total>0){bar.classList.remove('indet');const pct=Math.min(100,data.done/data.total*100);document.getElementById('overlay-fill').style.width=pct+'%';document.getElementById('overlay-pct').textContent=pct.toFixed(1)+'%';document.getElementById('overlay-mb').textContent=mb(data.done)+' / '+mb(data.total)+' MB'}}
+else if(ev==='overlay_progress'&&activeTransfer){activeTransfer={...activeTransfer,...data};renderActivity()}
 else if(ev==='overlay_hide'){overlayHide()}
 else if(ev==='cal_stats'||ev==='stats'){const loss=Number(data.loss);const tps=Number(data.tps);const step=Number(data.step);const target=ev==='cal_stats'?Number(data.total):Number(data.target);const tl=Number(data.time_left);if(isFinite(loss)){document.getElementById('stat-loss').textContent=loss.toFixed(4);document.getElementById('graph-last').textContent=loss.toFixed(4);if(loss>0){lossHistory.push(loss);if(lossHistory.length>MAXP*2)lossHistory.splice(0,lossHistory.length-MAXP*2)}}if(isFinite(tps))document.getElementById('stat-tps').textContent=Math.round(tps);if(isFinite(tl))document.getElementById('stat-time').textContent=Math.round(tl)+'m';document.getElementById('stat-round').textContent=ev==='cal_stats'?'—':(data.round!=null?data.round:'—');document.getElementById('stat-step-cur').textContent=isFinite(step)?step:0;document.getElementById('stat-step-tot').textContent=isFinite(target)?target:0;const pct=(isFinite(step)&&isFinite(target)&&target>0)?Math.min(100,(step/target)*100):0;document.getElementById('progress-bar').style.width=pct+'%';document.getElementById('progress-text').textContent=pct.toFixed(1)+'%';requestAnimationFrame(drawGraph)}
 else if(ev==='model_preview'){const container=document.getElementById('model-preview');const stepEl=document.getElementById('preview-step');if(!container||!stepEl)return;stepEl.textContent='Step '+data.step;let html='';if(data.cards&&data.cards.length>0){data.cards.forEach(card=>{const cls=card.match?'good':'bad';const badge=card.match?'✓':'✗';const prob=(typeof card.prob==='number'&&isFinite(card.prob))?(card.prob*100).toFixed(1)+'%':'';html+='<div class="pred-line '+cls+'"><div class="pred-main"><span class="pred-text">'+escapeHtml(card.context)+'</span><span class="pred-token">'+escapeHtml(card.pred)+'</span></div><div class="pred-side"><span class="pred-badge">'+badge+'</span><span>target: '+escapeHtml(card.target)+'</span><span>'+prob+'</span></div></div>'})}else{html='<div class="preview-empty">'+escapeHtml(t('waiting_preview'))+'</div>'}container.innerHTML=html}
