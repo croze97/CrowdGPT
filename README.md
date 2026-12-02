@@ -135,10 +135,16 @@ crowdgpt --headless                      # reuses the login saved by the app
 export CROWDGPT_PASSWORD= "<your password>"
 crowdgpt --headless --user NAME
 crowdgpt --headless --anon               # train without an account
-crowdgpt --headless --rounds 5           # stop after 5 rounds
+crowdgpt --headless --rounds 5           # limit the run to five attempts
+crowdgpt --headless --rounds 5 --require-accepted  # require at least one accepted upload
 ```
 
 To use the dashboard in a browser instead of the window, run `crowdgpt --web` (add `--no-browser` on a server, then open the printed address). See [Web UI](./DOCKER.md#5-web-ui) for the settings and remote access.
+
+Before requesting another assignment, the client waits for the previous upload. If a submission
+fails, training stops and the client keeps the update as `failed-delta-*.gz` in its checkpoint
+directory. Headless runs exit with code 9 on upload failure. With `--require-accepted`, exit code
+8 means the run ended without an accepted upload.
 
 Create an account without opening the desktop app:
 

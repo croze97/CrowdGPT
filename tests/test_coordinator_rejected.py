@@ -623,16 +623,40 @@ class DeltaFileOwnership(unittest.TestCase):
                 client.run_single_round_wrapper(SERVER, "tok", threading.Event(), _Events())
         self.assertTrue(self.old_delta.exists())
 
-    def test_real_uploader_deletes_its_file_after_success_or_failure(self):
-        for status, expected_log in ((200, "✅ Submitted successfully!"), (400, "❌ Round lost")):
-            with self.subTest(status=status):
-                delta = self.ckpt / f"delta-upload-{status}.gz"; delta.write_bytes(b"delta")
-                emit = _Events()
-                with mock.patch.object(client.requests, "post", return_value=_response(status, {"detail": "bad"} if status != 200 else {})):
-                    client._upload_delta_file(SERVER, {}, str(delta), 5, {}, emit, threading.Event())
-                self.assertFalse(delta.exists(), "the uploader owns the file and removes it when done")
-                self.assertTrue(any(expected_log in l for l in emit.logs()), emit.logs())
+    def test_real_uploader_reports_acceptance_and_deletes_file(self):
+        delta = self.ckpt / "delta-upload.gz"; delta.write_bytes(b"delta")
+        emit = _Events()
+        with mock.patch.object(client.requests, "post", return_value=_response(200, {"status": "success"})), \
+             mock.patch.object(client, "_upload_thread", None):
+            self.assertTrue(client._submit_delta_background(SERVER, {}, str(delta), 5, {"taskId": "t1"},
+                                                           emit, threading.Event(), round_number=1))
+            client._upload_thread.join(5)
+            self.assertFalse(client._upload_thread.is_alive())
+        self.assertFalse(delta.exists())
+        self.assertEqual([data for ev, data in emit.items if ev == "upload" and data["state"] == "accepted"], [
+            {"state": "accepted", "round": 1, "task_id": "t1", "done": 5, "total": 5},
+        ])
 
+    def test_rejected_delta_remains_after_cache_pruning(self):
+        delta = self.ckpt / "delta-upload.gz"; delta.write_bytes(b"delta")
+        emit = _Events()
+        refused = _response(400, {"detail": "Invalid sparse delta"})
+        with mock.patch.object(client, "chunked_submit_delta", return_value=refused), \
+             mock.patch.object(client, "MAX_DIRECT_UPLOAD_BYTES", 0):
+            self.assertFalse(client._upload_delta_file(SERVER, {}, str(delta), 5, {"taskId": "t1"}, emit,
+                                                        threading.Event()))
+        self.assertIn(("upload_result", {"state": "rejected", "detail": "HTTP 400: Invalid sparse delta"}), emit.items)
+        self.assertFalse(delta.exists())
+        retained = self.ckpt / "failed-delta-upload.gz"
+        os.utime(retained, (0, 0))
+        client.prune_hf_cache()
+        self.assertEqual(retained.read_bytes(), b"delta")
+
+    def test_unconfirmed_response_retains_the_delta(self):
+        delta = self.ckpt / "delta-upload.gz"; delta.write_bytes(b"delta")
+        with mock.patch.object(client.requests, "post", return_value=_response(200, {})):
+            self.assertFalse(client._upload_delta_file(SERVER, {}, str(delta), 5, {}, _Events(), threading.Event()))
+        self.assertEqual((self.ckpt / "failed-delta-upload.gz").read_bytes(), b"delta")
 
 class WrapperPropagation(unittest.TestCase):
     """run_single_round_wrapper turns a heartbeat refusal into CoordinatorRejected in the calling thread."""
@@ -842,6 +866,34 @@ class GuiLoop(unittest.TestCase):
         self._run(lambda *a, **k: None)
         self.assertEqual(self.rounds, self.MAX_ROUNDS)
         self.assertTrue(any("Round complete" in l for l in self.events.logs()))
+
+
+    def test_waits_for_upload_outcome_then_stops_on_rejection(self):
+        waiting = threading.Event()
+        detail = "HTTP 400: Invalid sparse delta"
+        previous_upload = client._wait_for_upload_before_round
+
+        def wait_for_upload(stop):
+            if client._upload_active():
+                waiting.set()
+            return previous_upload(stop)
+
+        def attempt(_server, _token, _stop, emit):
+            if self.rounds == 1:
+                def upload():
+                    if waiting.wait(5):
+                        emit("upload", {"state": "rejected", "detail": detail})
+                client._upload_thread = threading.Thread(target=upload)
+                client._upload_thread.start()
+            return True
+
+        with mock.patch.object(client, "_upload_thread", None), \
+             mock.patch.object(client, "_wait_for_upload_before_round", side_effect=wait_for_upload):
+            self._run(attempt)
+            client._upload_thread.join(5)
+        self.assertTrue(waiting.is_set())
+        self.assertEqual(self.rounds, 1)
+        self.assertIn(f"Training stopped after an upload failed. {detail}", self.events.logs())
 
 
 class Cli(unittest.TestCase):

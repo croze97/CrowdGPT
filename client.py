@@ -4328,15 +4328,12 @@ def _parse_task_meta(md, emit):
     else: emit('log', "[COHORT] disabled (server will use Krum for this shard)")
     return tid, gs, sl, cohort_mode, cc_seed, cc_steps, cc_bs, cc_accum, cc_autocast, cc_optim
 
-# ---- v3.1: background uploader (max 1 upload in flight; training continues meanwhile) ----
+# ---- Background uploader (one upload at a time) ----
 _upload_lock = threading.Lock()
 _upload_thread = None
 # Set only while the single background uploader runs, so the upload function
 # keeps its existing call signature (and its tests stay honest).
 _upload_timing = None
-# Task id of the delta the uploader is working on. The coordinator re-serves a task to a client until that
-# client's delta has landed, so without this guard a client would retrain the very same task while uploading it.
-_inflight_task_id = None
 # Uploads are aborted only on a real hard shutdown, never by pause/Stop: a
 # paused training loop must not kill a POST that already owns a finished round.
 _UPLOAD_ABORT = threading.Event()
@@ -4344,6 +4341,18 @@ _UPLOAD_ABORT = threading.Event()
 def _upload_active():
     t = _upload_thread
     return bool(t is not None and t.is_alive())
+
+def _wait_for_upload_before_round(se):
+    while _upload_active():
+        if se.wait(0.5):
+            return False
+    return not se.is_set()
+
+def _upload_failure_message(outcome):
+    if outcome.get("state") in ("failed", "rejected"):
+        detail = outcome.get("detail") or "See recent events for details."
+        return f"Training stopped after an upload failed. {detail}"
+    return None
 
 def _wait_for_upload(se, emit=None, poll=0.5, hb=None):
     """Block until the in-flight upload (if any) finishes. Returns False if stopped (or refused, via hb) first."""
@@ -4357,15 +4366,8 @@ def _wait_for_upload(se, emit=None, poll=0.5, hb=None):
         time.sleep(poll)
     return True
 
-def _bg_emit(emit):
-    """The uploader must not touch the live training UI: no overlay, no status changes."""
-    def _e(ev, *a, **k):
-        if ev in ('overlay_show', 'overlay_progress', 'overlay_hide', 'status'): return
-        return emit(ev, *a, **k)
-    return _e
-
-def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=None, timing=None):
-    global _upload_thread, _inflight_task_id
+def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=None, timing=None, round_number=None):
+    global _upload_thread
     # Only one upload at a time: if the previous one is still running, hold this (already written) delta until it is done.
     # The previous upload itself is never cancelled here. A refusal (hb) before the hand-over discards this delta.
     if not _wait_for_upload(se, emit, hb=hb) or (hb is not None and not hb.commit()):
@@ -4377,22 +4379,36 @@ def _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=
         return False
     with _upload_lock:
         _tid_up = (meta or {}).get("taskId")
+        identity = {"round": round_number, "task_id": _tid_up, "total": delta_size}
+
         def _run():
-            global _upload_timing, _inflight_task_id
+            global _upload_timing
             ok = False
+            result = {"state": "failed"}
+
+            def report(ev, data):
+                if ev == "overlay_progress":
+                    emit("upload", {**identity, **data, "state": "uploading"})
+                elif ev == "upload_result":
+                    result.update(data)
+                elif ev not in ("overlay_show", "overlay_hide", "status"):
+                    emit(ev, data)
+
             _upload_timing = timing
             try:
-                ok = _upload_delta_file(srv, h, delta_path, delta_size, meta, _bg_emit(emit), _UPLOAD_ABORT)
+                emit("upload", {**identity, "state": "uploading"})
+                ok = _upload_delta_file(srv, h, delta_path, delta_size, meta, report, _UPLOAD_ABORT)
             except BaseException as e:
+                result["detail"] = "Upload interrupted." if isinstance(e, KeyboardInterrupt) else "Upload failed."
                 try: emit('log', f"Upload failed: {e}")
                 except Exception: pass
-                try: os.unlink(delta_path)
-                except OSError: pass
             finally:
                 _upload_timing = None
-                if _inflight_task_id == _tid_up: _inflight_task_id = None
                 if timing is not None: timing.finish(ok=ok, error=None if ok else "upload_failed")
-        _inflight_task_id = _tid_up
+                if ok:
+                    result.update(state="accepted", done=delta_size)
+                outcome = {**identity, **result}
+                emit("upload", outcome)
         _upload_thread = threading.Thread(target=_run, daemon=True, name="crowdgpt-upload")
         _upload_thread.start()
     return True
@@ -4413,15 +4429,16 @@ def _join_upload(se=None, timeout=None):
         t.join(0.5)
 
 def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
-    """Upload one finished delta file and delete it. Runs in the background uploader thread."""
+    """Upload one finished delta and keep its file if the submission fails."""
     global _upload_timing
     upload_size_mb = delta_size / (1024 * 1024)
-    emit('log', f"⬆️ Uploading {upload_size_mb:.1f} MB delta to server (in background)...")
     r = None
     accepted = False
+    confirmed = False
     started = time.monotonic()
     timing = _upload_timing
     try:
+        emit('log', f"⬆️ Uploading {upload_size_mb:.1f} MB delta to server (in background)...")
         if delta_size <= MAX_DIRECT_UPLOAD_BYTES:
             r = None
             for attempt in range(3):
@@ -4444,29 +4461,50 @@ def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
         else: r = chunked_submit_delta(srv, h, delta_path, meta, emit, se)
         if r is not None and r.status_code == 200:
             try: j = r.json()
-            except Exception: j = {}
-            if j.get("duplicate"): emit("log", f"⏭️ Not counted by server ({j.get('reason','duplicate')})")
+            except ValueError: j = None
+            if not isinstance(j, dict) or j.get("status") != "success":
+                emit("log", "The coordinator gave no confirmation for this upload.")
+                emit("upload_result", {"state": "failed", "detail": "No coordinator confirmation."})
+            elif j.get("duplicate"):
+                confirmed = True
+                reason = j.get("reason", "duplicate")
+                emit("log", f"⏭️ Not counted by server ({reason})")
+                emit("upload_result", {"state": "duplicate", "detail": str(reason)})
             else:
+                confirmed = accepted = True
                 emit("log", "✅ Submitted successfully!")
-                accepted = True
         elif r is not None:
             code = r.status_code; detail = _http_detail(r)
+            error = f"HTTP {code}" + (f": {detail}" if detail else "")
+            emit("upload_result", {"state": "rejected", "detail": error})
             if code == 401:
                 if _auth_really_rejected(srv, h, emit):
                     _clear_saved_token_if_matches(h)
-                    emit("log", f"❌ Round lost — session expired during upload (HTTP 401): {detail}")
+                    emit("log", f"Session expired during upload ({error})")
                 else:
-                    emit("log", f"❌ Round lost — upload got HTTP 401 but your session is still valid (proxy hiccup?): {detail}")
+                    emit("log", f"Upload received {error}. The saved session is still valid.")
             elif code == 403:
-                emit("log", f"❌ Round lost — coordinator rejected the upload (HTTP 403): {detail or 'forbidden'}")
+                emit("log", f"The coordinator rejected the upload ({error}).")
             elif code == 426:
-                emit("log", f"❌ Round lost — client update required (HTTP 426): {detail or 'update the client'}")
+                emit("log", f"Client update required ({error}).")
             else:
-                emit("log", f"❌ Round lost — submit failed (HTTP {code}): {detail}")
-    except Exception as e: emit("log", f"Upload failed: {e}")
+                emit("log", f"Upload rejected ({error}).")
+    except Exception as e:
+        emit("log", f"Upload failed: {e}")
+        emit("upload_result", {"state": "failed", "detail": "See recent events."})
     finally:
-        try: os.unlink(delta_path)
-        except OSError: pass
+        if confirmed:
+            try: os.unlink(delta_path)
+            except OSError: pass
+        else:
+            path = Path(delta_path)
+            retained = path.with_name(f"failed-{path.name}")
+            try:
+                path.rename(retained)
+            except OSError as exc:
+                emit("log", f"Could not rename the failed upload at {path}: {exc}")
+            else:
+                emit("log", f"Saved the failed upload for task {meta.get('taskId', 'unknown')} at {retained}")
         gc.collect()
         if timing is not None:
             timing.phase(
@@ -4622,10 +4660,6 @@ def run_single_round_wrapper(srv, at, se, emit):
         if md is None: return
         tid, gs, sl, cohort_mode, cc_seed, cc_steps, cc_bs, cc_accum, cc_autocast, cc_optim = _parse_task_meta(md, emit)
         if not tid: return
-        if tid == _inflight_task_id and _upload_active():
-            emit('log', f"⏳ Task {tid} is the one whose delta is still uploading; waiting for it to land before taking new work.")
-            _wait_for_upload(se)
-            return
         hb.tid = tid; iw = ie = None
 
         # Fail fast if selected GPU has no matching kernels in installed PyTorch
@@ -4938,7 +4972,8 @@ def run_single_round_wrapper(srv, at, se, emit):
         finally: iw = None; model = None; del si, sv, pl, _block; _clear_accel_cache(train_device); _trim_heap()
         
         upload_size_mb = delta_size / (1024 * 1024); meta = {"taskId": tid, "loss": fl, "localSteps": micro_step, "tokensProcessed": tt, "loraRank": 0, "isDelta": True, "weightFormat": "bf16", "hasEngram": has_engram, "engramSparseCount": engram_sparse_count, "deltaCodec": _codec, **_base_meta, **submit_extra}
-        timing_handoff = _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se, hb=hb, timing=timing)   # discards the delta if refused
+        timing_handoff = _submit_delta_background(srv, h, delta_path, delta_size, meta, emit, se,
+                                                 hb=hb, timing=timing, round_number=cr)
         uck.clear()
         threading.Thread(target=prefetch_latest_hf_weights, args=(se, emit), daemon=True).start()
         if not timing_handoff:
@@ -5276,6 +5311,14 @@ class Api:
         if not self.max_rounds or round_count < self.max_rounds: return False
         self.emit('log', f"Reached {self.max_rounds} rounds."); return True
 
+    def _upload_event(self, ev, data):
+        if ev == "upload":
+            reason = _upload_failure_message(data)
+            if reason:
+                self.stop_event.set()
+                self.emit("log", reason)
+        self.emit(ev, data)
+
     def _rs(self):
         start_tokenizer_loader()
         if _GUI_MODE and _HW_PROBE.get("data") is None:
@@ -5284,11 +5327,11 @@ class Api:
         except Exception as e:
             self.emit('log', f"Error: {e}"); self.emit('status', 'idle'); return
         round_count = 0; fails = 0
-        while not self.stop_event.is_set():
+        while _wait_for_upload_before_round(self.stop_event):
             if not _gpu_preflight(self.vram_gb, self.stop_event, self.emit): break
             round_count += 1; apply_vram_override(self.vram_gb)
             self.emit('log', f"{'='*40}\nStarting Round Cycle #{round_count}\n{'='*40}")
-            try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self.emit)
+            try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self._upload_event)
             except AuthRejected:
                 self.auth_token = None; self.emit('status', 'idle'); self.emit('log', "🔒 Session expired — please log in again.")
                 try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
@@ -5311,7 +5354,9 @@ class Api:
                 fails += 1
             else: fails = 0
             if self.stop_event.is_set(): break
-            if self._round_cap_reached(round_count): break
+            if self._round_cap_reached(round_count):
+                _join_upload()
+                break
             wait_s = 10 if not fails else min(10 * 2 ** (fails - 1), 300)     # back off on repeated failures: each retry re-downloads the weights
             self._check_updates_between_rounds(); self.emit('status', 'waiting')
             self.emit('log', f"✅ Round complete. Auto-relaunching next round in {wait_s}s..." if not fails
@@ -5940,6 +5985,8 @@ _HEADLESS_EXIT_MESSAGES = {
     3: "Backend setup failed.",
     5: "Could not fetch task metadata from the coordinator.",
     6: "The coordinator rejected this client's architecture.",
+    8: "The coordinator accepted no contributions during this run.",
+    9: "Training stopped after an upload failed.",
 }
 
 def render_client_html(template):
@@ -5968,7 +6015,9 @@ def parse_args():
     p.add_argument("--anon", action="store_true", help="train without an account")
     p.add_argument("--backend", default=None, choices=["auto", "cpu", "cuda", "rocm", "mps", "xpu", "directml"])
     p.add_argument("--vram-gb", type=float, default=0.0)
-    p.add_argument("--rounds", type=int, default=0)
+    p.add_argument("--rounds", type=int, default=0, help="maximum round attempts (0 means unlimited)")
+    p.add_argument("--require-accepted", action="store_true",
+                   help="exit with code 8 if the coordinator accepts no uploads during a bounded headless run")
     p.add_argument("--no-tokenizer", action="store_true")
     p.add_argument("--no-update", action="store_true")
     p.add_argument("--no-engram", action="store_true")
@@ -5998,6 +6047,9 @@ def parse_args():
     os.environ["CROWDGPT_DILOCO_INNER"] = str(int(getattr(args, "diloco_inner", 0) or 0))
     if args.json and not args.doctor:
         p.error("--json requires --doctor")
+    if args.require_accepted and (not args.headless or args.web or args.dry_run or args.rounds <= 0
+                                  or args.doctor or args.login or args.register):
+        p.error("--require-accepted requires --headless --rounds N with N greater than zero")
     return args
 
 def _headless_emit(verbose=False):
@@ -6139,16 +6191,35 @@ def _run_headless(args, emit, dashboard=None, control=None):
         if md is None: return 5
         return 0
 
-    max_rounds = args.rounds if args.rounds and args.rounds > 0 else 0; round_count = 0
+    max_rounds = max(0, args.rounds or 0)
+    round_count = accepted = 0
+    upload_failed = False
+
+    def report(event, data):
+        nonlocal accepted, upload_failed
+        if event == "upload":
+            if data.get("state") == "accepted":
+                accepted += 1   # upload events come from one worker, joined before reading the total
+            reason = _upload_failure_message(data)
+            if reason:
+                upload_failed = True
+                control.request_quit(announce=False)
+                emit("log", reason)
+        emit(event, data)
+
     while not control.quit_event.is_set():
         if control.pause_event.is_set():
             control.wait_while_paused()
             if control.quit_event.is_set(): break
             continue
+        if not _wait_for_upload_before_round(stop_event):
+            if control.pause_event.is_set() and not control.quit_event.is_set():
+                continue
+            break
         if not _gpu_preflight(args.vram_gb, stop_event, emit): break
         round_count += 1; apply_vram_override(args.vram_gb)
-        log.info(f"Round {round_count}" + (f"/{max_rounds}" if max_rounds else ""))
-        try: run_single_round_wrapper(args.server, auth_token, stop_event, emit)
+        log.info(f"Round attempt {round_count}" + (f"/{max_rounds}" if max_rounds else ""))
+        try: run_single_round_wrapper(args.server, auth_token, stop_event, report)
         except AuthRejected: return 2
         except CoordinatorRejected:
             _join_upload(stop_event, timeout=(15.0 if stop_event.is_set() else None)); return 7   # let an earlier round's upload finish; if the user quit, wait at most 15s (a second Ctrl+C force-quits)
@@ -6177,6 +6248,11 @@ def _run_headless(args, emit, dashboard=None, control=None):
         stop_event.wait(timeout=10.0)
     # normal end of the run: the last round's upload must finish however long it takes; on quit wait at most 15s
     _join_upload(stop_event, timeout=(15.0 if stop_event.is_set() else None))
+    log.info("Run summary: %d round attempt(s), %d accepted upload(s).", round_count, accepted)
+    if upload_failed:
+        return 9
+    if getattr(args, "require_accepted", False) and not accepted:
+        return 8
     return 0
 
 _STALL_FH = None

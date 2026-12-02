@@ -166,5 +166,31 @@ class NoUpdate(unittest.TestCase):
         self._check(no_update=True).assert_not_called()
 
 
+class AcceptedUpload(unittest.TestCase):
+    def _run(self, outcome, rounds=1):
+        args = _args(anon=True, backend="cpu", vram_gb=0, server=SERVER, no_tokenizer=True,
+                     dry_run=False, rounds=rounds, no_update=True, require_accepted=True)
+
+        def round_attempt(_server, _token, _stop, emit):
+            emit("upload", {"state": outcome})
+            return True
+
+        with mock.patch.multiple(client, _do_backend_setup=mock.DEFAULT, _join_upload=mock.DEFAULT,
+                                 _install_stop_signal_handlers=mock.DEFAULT), \
+             mock.patch.object(client, "_gpu_preflight", return_value=True), \
+             mock.patch.object(client, "run_single_round_wrapper", side_effect=round_attempt) as run:
+            code = client._run_headless(args, _Events())
+        run.assert_called_once()
+        return code
+
+    def test_requires_a_confirmed_upload(self):
+        self.assertEqual(self._run("accepted"), 0)
+        self.assertEqual(self._run("duplicate"), 8)
+
+    def test_stops_after_an_upload_error(self):
+        self.assertEqual(self._run("failed", rounds=3), 9)
+        self.assertEqual(self._run("rejected", rounds=3), 9)
+
+
 if __name__ == "__main__":
     unittest.main()
