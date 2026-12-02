@@ -178,10 +178,6 @@ class ResolveWebToken(unittest.TestCase):
         self.assertTrue(token)
         self.assertEqual(self.path.read_text().strip(), token)
 
-    def test_default_path_is_checkpoint_web_token(self):
-        self.assertEqual(client.WEB_TOKEN_FILE, client.CHECKPOINT_DIR / "web_token")
-
-
 HOSTS = {  # host -> loopback?
     "127.0.0.1": True, "::1": True, "localhost": True,
     "0.0.0.0": False, "::": False, "192.168.1.20": False,

@@ -2,6 +2,9 @@
 .gitignore
 .github
 .env
+config.json
+config.lock
+.config-*.tmp
 checkpoints/
 __pycache__/
 *.pyc

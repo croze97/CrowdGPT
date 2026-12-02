@@ -1616,9 +1616,9 @@ class InstallerAPI:
 
     def _copy_tree(self, src, dst):
         excludes = {".git", ".venv", ".installer-venv", "checkpoints",
-                    "pending_uploads", "__pycache__", ".installed-version"}
+                    "pending_uploads", "__pycache__", ".installed-version", "config.json", "config.lock"}
         for item in src.iterdir():
-            if item.name in excludes:
+            if item.name in excludes or item.match(".config-*.tmp"):
                 continue
             target = dst / item.name
             if item.is_dir():

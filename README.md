@@ -151,7 +151,7 @@ crowdgpt --register --user NAME --email you@example.com --password '...'
 
 Prefer the hidden prompt. Passing `--password` is intended for automation and may
 leave the value in shell history or the process list. Registration saves the session
-token in `checkpoints/auth_token.json`, so the next `crowdgpt --headless` run can
+token in `config.json`, so the next `crowdgpt --headless` run can
 reuse it. Registration exits without training.
 
 Log in to an existing account and save the session, again without the desktop app:
@@ -161,8 +161,30 @@ crowdgpt --login --user NAME
 # prompts for the password without echoing it
 ```
 
-`--login` also accepts `CROWDGPT_PASSWORD` or `--password`, with the same caveat as above. It saves the session in `checkpoints/auth_token.json` and exits without training.
+`--login` also accepts `CROWDGPT_PASSWORD` or `--password`, with the same caveat as above. It saves the session in `config.json` and exits without training.
 
+
+## Client settings
+
+The client stores preferences and device and session state in an owner-only `config.json` next
+to the installation, or in the persistent data directory when `checkpoints` is a symlink.
+Existing settings and tokens are migrated on startup. Set options in `settings` using lowercase
+names without the `CROWDGPT_` prefix. For example:
+
+```json
+{
+  "version": 1,
+  "settings": {
+    "backend": "auto",
+    "rounds": 5,
+    "no_tokenizer": true
+  }
+}
+```
+
+An explicit CLI argument takes precedence, followed by `settings`, legacy environment
+variables, and preferences saved by the app. Set `"inherit_environment": false` to ignore
+legacy client environment options. Keep `config.json` private because it can contain tokens.
 
 ## Troubleshooting
 
@@ -240,7 +262,7 @@ When releasing a client change, bump `CLIENT_VERSION` in `client.py` to a strict
 - **Stuck on "Pool matchmaking 1/3 (waiting for peers)"**: each round is trained by a pool of 3 clients with compatible hardware and precision. When few people are online, waiting is normal.
 - **GPU not used**: check the `Backend:` line in the log. GTX 10xx and older need the cu126 PyTorch build (see `requirements_cuda.txt`). `--backend` forces a specific one.
 - **Out of memory**: `--vram-gb` limits how much VRAM the client plans to use. Layers that don't fit are streamed from RAM.
-- **Files**: login, settings and downloaded weights are in `checkpoints/` next to `client.py` (`~/.local/share/crowdgpt` on Linux, `~/Library/Application Support/CrowdGPT` on macOS, `%LOCALAPPDATA%\CrowdGPT` on Windows).
+- **Files**: login and settings are in `config.json` and downloaded weights are in `checkpoints/` next to `client.py` (`~/.local/share/crowdgpt` on Linux, `~/Library/Application Support/CrowdGPT` on macOS, `%LOCALAPPDATA%\CrowdGPT` on Windows).
 
 
 ## ⏳ Legacy installation (deprecated)

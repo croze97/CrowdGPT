@@ -61,7 +61,7 @@ class RunWeb(unittest.TestCase):
     def setUp(self):
         self.calls = []; self.apis = []; self.servers = []; self.app_opts = []
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
-        self.token_file = Path(tmp.name) / "web_token"
+        self.config = Path(tmp.name) / "config.json"
 
         def make_api():
             api = _FakeApi(self.calls); self.apis.append(api); return api
@@ -84,7 +84,8 @@ class RunWeb(unittest.TestCase):
             mock.patch.object(client, "_load_client_html_template", return_value=_TEMPLATE),
             mock.patch.object(client, "_join_upload", side_effect=lambda *a, **k: self.calls.append(("join_upload", k.get("timeout")))),
             mock.patch.object(client, "do_login", return_value=(None, "network")),
-            mock.patch.object(client, "WEB_TOKEN_FILE", self.token_file),
+            mock.patch.object(client, "CONFIG_FILE", self.config),
+            mock.patch.object(client, "_CONFIG", {}),
             mock.patch.object(cw, "WebServer", side_effect=make_server),
             mock.patch.object(cw, "create_web_app", side_effect=make_app),
             mock.patch.dict(client.os.environ, {}, clear=False),
@@ -165,11 +166,22 @@ class RunWeb(unittest.TestCase):
         self.assertIsNone(opts["token"])  # auto on loopback: no token
         self.assertEqual((srv.host, srv.port), ("127.0.0.1", 8765))
 
+    def test_manual_auth_forms_use_configured_coordinator(self):
+        server = "https://coord.example/?team=a&region=b"
+        client._CONFIG["settings"] = {"server": server}
+        template = Path(__file__).resolve().parents[1] / "client.html"
+        client._load_client_html_template.return_value = template.read_text(encoding="utf-8")
+        self.assertEqual(self._run(), 0)
+        self.assertEqual(self.apis[0].server_url, server)
+        html = self.app_opts[0]["html"]
+        self.assertEqual(html.count('value="https://coord.example/?team=a&amp;region=b"'), 2)
+        self.assertNotIn(f'value="{client.DEFAULT_SERVER}"', html)
+
     def test_token_required_off_loopback(self):
         self._run("--web-host", "10.0.0.5")
         token = self.app_opts[0]["token"]
         self.assertTrue(token)
-        self.assertEqual(self.token_file.read_text().strip(), token)
+        self.assertEqual(client._read_config()["local_web_token"], token)
         self.assertIn("10.0.0.5", self.app_opts[0]["allowed_hosts"])
 
     def test_star_turns_host_check_off(self):

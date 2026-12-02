@@ -78,9 +78,10 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:False")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
-import re, sys, io, json, time, struct, math, gc, threading, queue, base64, logging, tempfile, atexit, subprocess, hashlib, shutil, ctypes, signal, argparse, datetime, uuid, getpass
+import re, sys, io, json, time, struct, math, gc, threading, queue, base64, logging, tempfile, atexit, subprocess, hashlib, shutil, ctypes, signal, argparse, datetime, uuid, getpass, secrets
 import platform
-from html import unescape as _html_unescape
+from contextlib import contextmanager
+from html import escape as _html_escape, unescape as _html_unescape
 import webbrowser
 # pythonw.exe (what CrowdGPT.pyw / the Start-Menu shortcut use) starts with sys.stdout/sys.stderr = None: every print() or
 # logging StreamHandler would raise. Give them a sink.
@@ -102,10 +103,77 @@ try:
 except Exception:
     msvcrt = None
 
+APP_DIR = Path(__file__).resolve().parent
+CHECKPOINT_DIR = APP_DIR / "checkpoints"
+# Docker and other contained installs link checkpoints into their persistent state volume.
+STATE_DIR = CHECKPOINT_DIR.resolve().parent if CHECKPOINT_DIR.is_symlink() else APP_DIR
+CONFIG_FILE = STATE_DIR / "config.json"
+
+
+def _read_config():
+    try:
+        with CONFIG_FILE.open(encoding="utf-8") as source:
+            config = json.load(source)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(config, dict) or config.get("version", 1) != 1:
+        raise ValueError("expected a version 1 object")
+    for key in ("settings", "preferences", "session", "device"):
+        if key in config and not isinstance(config[key], dict):
+            raise ValueError(f"{key} must be an object")
+    if "inherit_environment" in config and not isinstance(config["inherit_environment"], bool):
+        raise ValueError("inherit_environment must be true or false")
+    return config
+
+
+try:
+    _CONFIG = _read_config()
+except (OSError, ValueError) as exc:
+    raise SystemExit(f"Could not read {CONFIG_FILE} ({type(exc).__name__}). Check the config file and restart.") from None
+
+
+def _option_text(value):
+    # Existing option readers expect strings, including 0/1 switches and comma-separated lists.
+    if isinstance(value, bool): return "1" if value else "0"
+    if isinstance(value, list): return ",".join(str(item) for item in value)
+    return str(value)
+
+
+_CLI_OPTIONS = {}
+
+
+def _setting(name, default=None):
+    if name in _CLI_OPTIONS:
+        return _CLI_OPTIONS[name]
+    value = _CONFIG.get("settings", {}).get(name.removeprefix("CROWDGPT_").lower())
+    if value is not None:
+        return _option_text(value)
+    if _CONFIG.get("inherit_environment", True) and os.environ.get(name) not in (None, ""):
+        return os.environ[name]
+    value = _CONFIG.get("preferences", {}).get(name.removeprefix("CROWDGPT_").lower())
+    return default if value is None else _option_text(value)
+
+
+def _flag(name):
+    return _setting(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _settings_env():
+    """Options for helpers that already accept an environment-shaped mapping."""
+    options = {"CROWDGPT_" + key.upper(): _option_text(value)
+               for key, value in _CONFIG.get("preferences", {}).items() if value is not None}
+    if _CONFIG.get("inherit_environment", True):
+        options.update({key: value for key, value in os.environ.items() if value})
+    options.update({"CROWDGPT_" + key.upper(): _option_text(value)
+                    for key, value in _CONFIG.get("settings", {}).items() if value is not None})
+    options.update(_CLI_OPTIONS)
+    return options
+
+
 # Linux/WebKitGTK: a white, empty window usually means the web view lost its GPU context (NVIDIA drivers, or VRAM taken
 # by training). The dashboard is simple, so render it in software and keep the GPU for training.
 # CROWDGPT_WEBKIT_GPU=1 keeps WebKit's GPU rendering.
-if sys.platform.startswith("linux") and os.environ.get("CROWDGPT_WEBKIT_GPU", "0") != "1":
+if sys.platform.startswith("linux") and _setting("CROWDGPT_WEBKIT_GPU", "0") != "1":
     os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
     os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
 try:
@@ -172,7 +240,7 @@ class TimingRecorder:
     """Opt-in per-round phase timer. Construction and writes never raise."""
 
     def __init__(self, path=None, round_id=None):
-        raw = path if path is not None else os.environ.get(TIMING_ENV_VAR, "")
+        raw = path if path is not None else _setting(TIMING_ENV_VAR, "")
         self.path = Path(raw).expanduser() if str(raw).strip() else None
         self.round = round_id
         self.started = time.monotonic()
@@ -259,7 +327,7 @@ class UnitCheckpoint:
 
     @classmethod
     def from_env(cls, task_id):
-        try: every = int(os.environ.get("CROWDGPT_UNIT_CHECKPOINT_EVERY", "0") or 0)
+        try: every = int(_setting("CROWDGPT_UNIT_CHECKPOINT_EVERY", "0") or 0)
         except ValueError: every = 0
         return cls(task_id, every)
 
@@ -466,7 +534,7 @@ def _apply_update(new_files):
             except Exception: pass
 
 def check_for_update():
-    if getattr(torch.version, "hip", None) and os.environ.get("CROWDGPT_ROCM_AUTOUPDATE") != "1": return False
+    if getattr(torch.version, "hip", None) and _setting("CROWDGPT_ROCM_AUTOUPDATE") != "1": return False
     remote, hash_py, hash_html = _fetch_remote_version()
     if not remote or _parse_version(remote) <= _parse_version(CLIENT_VERSION): return False
     downloaded = _download_new_client(remote, hash_py, hash_html)
@@ -482,12 +550,6 @@ def _restart_self(resume_training=False):
         subprocess.Popen(args, close_fds=True, creationflags=0x00000008); sys.exit(0)
     else: os.execv(python, args)
 
-CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
-CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-AUTH_TOKEN_FILE = CHECKPOINT_DIR / "auth_token.json"
-GPU_SELECTION_FILE = CHECKPOINT_DIR / "selected_gpu.json"
-DEVICE_ID_FILE = CHECKPOINT_DIR / "device_id.json"
-WEB_TOKEN_FILE = CHECKPOINT_DIR / "web_token"
 
 def _write_private(path, text):
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -495,8 +557,80 @@ def _write_private(path, text):
     try: os.chmod(str(path), 0o600)
     except OSError: pass
 
+@contextmanager
+def _local_file_lock(path):
+    """Serialize cooperating processes on a sibling file that never gets replaced."""
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lock:
+        if os.name == "nt":
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _edit_config(edit):
+    """Read, update and atomically replace the owner-only config."""
+    global _CONFIG
+    with _local_file_lock(CONFIG_FILE.with_suffix(".lock")):
+        config = _read_config()
+        before = json.dumps(config)
+        result = edit(config)
+        config["version"] = 1
+        latest = json.dumps(config, indent=2) + "\n"
+        if json.dumps(config) != before:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_FILE.parent,
+                                             prefix=".config-", suffix=".tmp", delete=False) as target:
+                tmp = Path(target.name)
+                try:
+                    target.write(latest)
+                    target.flush()
+                    os.fsync(target.fileno())
+                except BaseException:
+                    target.close()
+                    tmp.unlink(missing_ok=True)
+                    raise
+            try:
+                os.replace(tmp, CONFIG_FILE)
+            finally:
+                tmp.unlink(missing_ok=True)
+        if os.name != "nt":
+            CONFIG_FILE.chmod(0o600)
+        _CONFIG = config
+    return result
+
+
+def _save_setting(key, value):
+    _edit_config(lambda config: config.setdefault("preferences", {}).__setitem__(key, value))
+
+
+def _load_session():
+    config = _read_config()
+    if "session" in config:
+        return config["session"]
+    return _legacy_config_object(CHECKPOINT_DIR / "auth_token.json")
+
+
+def _clear_session(token=None):
+    def clear(config):
+        session = config.get("session")
+        if session is None:
+            session = _legacy_config_object(CHECKPOINT_DIR / "auth_token.json")
+        if token is None or session.get("token") == token:
+            config["session"] = {}
+    _edit_config(clear)
+
+
+def _web_access_token():
+    def ensure(config):
+        token = config.get("local_web_token")
+        if not isinstance(token, str) or len(token) < 16:
+            config["local_web_token"] = secrets.token_urlsafe(32)
+        return config["local_web_token"]
+    return _edit_config(ensure)
+
+
 # ---- update consent (asked once, in the GUI, on a fresh install) ----
-UPDATE_POLICY_FILE = CHECKPOINT_DIR / "update_policy.json"
 GITHUB_URL = "https://github.com/Vxtzq/CrowdGPT"
 _UPDATE_ALIASES = {"a": "off", "off": "off", "never": "off", "no": "off", "0": "off",
                    "b": "ask", "ask": "ask",
@@ -505,25 +639,18 @@ _UPDATE_PROMPTED = set()             # versions already announced this session (
 _UPDATE_APPROVED = threading.Event() # user pressed "Update now" while a round was running: apply at the round boundary
 
 def _update_mode():
-    """off | ask | auto | pending. CROWDGPT_UPDATE_POLICY (a/b/c or off/ask/auto) wins, then the saved choice.
-    Nothing chosen yet: the desktop GUI is 'pending' (no update installs until the user answers the popup);
-    headless/CLI/web/Docker keep the historical behaviour, 'auto'."""
-    env = os.environ.get("CROWDGPT_UPDATE_POLICY", "").strip().lower()
-    if env in _UPDATE_ALIASES: return _UPDATE_ALIASES[env]
-    try:
-        m = _UPDATE_ALIASES.get(str(json.loads(UPDATE_POLICY_FILE.read_text(encoding="utf-8")).get("mode", "")).lower())
-        if m: return m
-    except Exception: pass
-    return "pending" if _GUI_MODE else "auto"
+    """A fresh desktop asks for consent. Other modes default to auto."""
+    mode = _UPDATE_ALIASES.get(_setting("CROWDGPT_UPDATE_POLICY", "").strip().lower())
+    return mode or ("pending" if _GUI_MODE else "auto")
 
 def _save_update_mode(mode):
     mode = _UPDATE_ALIASES.get(str(mode).strip().lower())
     if not mode: return None
-    _write_private(UPDATE_POLICY_FILE, json.dumps({"mode": mode, "chosen_at": int(time.time())}))
+    _save_setting("update_policy", mode)
     return mode
 
 def _update_blocked():
-    return bool(getattr(torch.version, "hip", None)) and os.environ.get("CROWDGPT_ROCM_AUTOUPDATE") != "1"
+    return bool(getattr(torch.version, "hip", None)) and _setting("CROWDGPT_ROCM_AUTOUPDATE") != "1"
 
 def _offer_update(emit):
     """'Ask' mode: announce a newer signed release once per version; nothing is downloaded or installed."""
@@ -536,79 +663,82 @@ def _offer_update(emit):
     return remote
 
 def _save_auth_token(server, username, token, remember=True):
-    _write_private(AUTH_TOKEN_FILE, json.dumps({
-        "token": token,
-        "username": username,
-        "server": server,
-        "remember": bool(remember),
-    }))
+    session = {"token": token, "username": username, "server": server, "remember": bool(remember)}
+    _edit_config(lambda config: config.update(session=session))
 
 def _migrate_cwd_checkpoints():
     old = Path.cwd() / "checkpoints"
-    try:
-        if not old.is_dir() or old.resolve() == CHECKPOINT_DIR: return
-    except OSError: return
-    for name in ("hf_weights", "auth_token.json", "selected_backend.json", "selected_vram.json"):
+    if not old.is_dir() or old.resolve() == CHECKPOINT_DIR.resolve():
+        return
+    for name in ("hf_weights", "auth_token.json", "device_id.json", "selected_backend.json",
+                 "selected_vram.json", "selected_gpu.json", "update_policy.json", "web_token"):
         src, dst = old / name, CHECKPOINT_DIR / name
         if src.exists() and not dst.exists():
-            try: shutil.move(str(src), str(dst)); log.info(f"[cache] moved {src} -> {dst}")
-            except Exception as e: log.warning(f"[cache] could not move {src}: {e}")
+            try:
+                shutil.move(str(src), str(dst))
+            except OSError as exc:
+                log.warning("[cache] Could not move %s (%s)", src.name, type(exc).__name__)
     try: old.rmdir()
     except OSError: pass
 
-try: _migrate_cwd_checkpoints()
-except Exception: pass
-if AUTH_TOKEN_FILE.exists():
-    try: os.chmod(str(AUTH_TOKEN_FILE), 0o600)
-    except OSError: pass
+def _legacy_config_object(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-def _load_or_create_device_id() -> str:
-    """Stable per-install ID used to distinguish multiple devices on one account.
-    The coordinator keys per-client dicts on user:<uuid>:dev:<device>, so two
-    devices running the same account are treated as distinct training clients
-    (separate pools, delta slots, quotas). The UUID part is still used for
-    user-level bans / trust / token accounting."""
-    def _read_id():
-        try:
-            v = json.loads(DEVICE_ID_FILE.read_text()).get("id")
-            if isinstance(v, str) and 8 <= len(v) <= 32: return v
-        except Exception:
-            pass
-        return None
 
-    winner = _read_id()
-    if winner: return winner
-    new_id = uuid.uuid4().hex[:16]
-    payload = json.dumps({"id": new_id, "created": time.time()})
-    for _ in range(3):
-        try:
-            fd = os.open(str(DEVICE_ID_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            # Another process won the create race. Give it a moment to finish writing,
-            # then use its ID so both instances agree on one device identity.
-            for _ in range(20):
-                winner = _read_id()
-                if winner: return winner
-                time.sleep(0.05)
-            # A corrupt/empty file would otherwise make every launch generate a new
-            # ID; clear it and retry the exclusive create (bounded).
-            try: os.unlink(str(DEVICE_ID_FILE))
-            except OSError: break
-            continue
-        except OSError:
-            return new_id
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload); f.flush(); os.fsync(f.fileno())
-            return new_id
-        except Exception:
-            try: os.unlink(str(DEVICE_ID_FILE))
-            except OSError: pass
-            return new_id
-    return new_id
+def _initialize_config():
+    """Migrate valid installation state and persist one device identity across concurrent launches."""
+    legacy_files = []
 
-DEVICE_ID = _load_or_create_device_id()
-log.info(f"[device] id={DEVICE_ID[:8]}… ({DEVICE_ID_FILE.name})")
+    def migrate(config):
+        for filename, field, required in (("auth_token.json", "session", "token"),
+                                          ("device_id.json", "device", "id")):
+            path = CHECKPOINT_DIR / filename
+            old = _legacy_config_object(path)
+            if old.get(required):
+                config.setdefault(field, old)
+                legacy_files.append(path)
+        for filename, old_key, key in (("selected_backend.json", "backend", "backend"),
+                                       ("selected_vram.json", "vram_gb", "vram_gb"),
+                                       ("selected_gpu.json", "index", "gpu_index"),
+                                       ("update_policy.json", "mode", "update_policy")):
+            path = CHECKPOINT_DIR / filename
+            old = _legacy_config_object(path)
+            if old.get(old_key) is not None:
+                config.setdefault("preferences", {}).setdefault(key, old[old_key])
+                legacy_files.append(path)
+        old_web_token = CHECKPOINT_DIR / "web_token"
+        try: token = old_web_token.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError): token = ""
+        if len(token) >= 16:
+            config.setdefault("local_web_token", token)
+            legacy_files.append(old_web_token)
+        device_id = config.get("device", {}).get("id")
+        if not isinstance(device_id, str) or not 8 <= len(device_id) <= 32:
+            device_id = uuid.uuid4().hex[:16]
+            config["device"] = {"id": device_id, "created": time.time()}
+        return device_id
+
+    device_id = _edit_config(migrate)
+    for path in legacy_files:
+        try: path.unlink(missing_ok=True)
+        except OSError: log.warning("Could not remove migrated file %s", path.name)
+    return device_id
+
+
+DEVICE_ID = None
+
+
+def _initialize_runtime():
+    global DEVICE_ID
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    _migrate_cwd_checkpoints()
+    DEVICE_ID = _initialize_config()
+    log.info("[device] id=%s… (%s)", DEVICE_ID[:8], CONFIG_FILE.name)
+
 
 MAX_CACHED_REVISIONS = 1; MAX_HF_CACHE_GB = 6.0; STALE_PART_AGE_SEC = 60 * 60; STALE_BAK_AGE_SEC = 24 * 60 * 60
 # A half-open download must not stall a training round for an hour. The
@@ -687,10 +817,11 @@ def prune_hf_cache(keep_revision: str = None, log_fn=None):
         except Exception: pass
     except Exception as e: log.warning(f"[cache] prune failed: {e}")
 
-try: prune_hf_cache()
-except Exception: pass
-
 DEFAULT_SERVER = "https://server.crowdgpt.net"
+
+
+def _configured_server():
+    return _setting("CROWDGPT_SERVER") or DEFAULT_SERVER
 DATASET_REPO_ID = "Vxtzq/CrowdGPT"
 TOKENIZER_REPO = "Qwen/Qwen3-0.6B"
 HF_MODEL_REPO_ID = "Vxtzq/Crowd-v1.5"
@@ -708,10 +839,10 @@ N_HEADS = MODEL_CONFIG["nHeads"]; N_KV_HEADS = MODEL_CONFIG["nKvHeads"]; HEAD_DI
 MAX_SEQ_LEN = MODEL_CONFIG["maxSeqLen"]; MLP_HIDDEN = MODEL_CONFIG["mlpHidden"]
 ENG_NUM_BUCKETS = 227865
 
-ENGRAM_ACTIVE = os.environ.get("CROWDGPT_ENGRAM", "1") == "1"
+ENGRAM_ACTIVE = _setting("CROWDGPT_ENGRAM", "1") == "1"
 # Opt-in 1-bit delta container (see _ngd1_compress). "off" keeps the dense gzip path; a
 # coordinator only accepts "ngd1" once it ships the decoder, so this stays opt-in.
-DELTA_CODEC = (os.environ.get("CROWDGPT_DELTA_CODEC", "off") or "off").strip().lower()
+DELTA_CODEC = (_setting("CROWDGPT_DELTA_CODEC", "off") or "off").strip().lower()
 
 # The coordinator can dictate the base codec for a round in the task payload
 # (`crossCheck.targetDeltaCodec`), so a fleet of 100 volunteers converges on sparse without
@@ -723,13 +854,13 @@ CODEC_CAPABILITY = "sparse"          # advertised as X-Client-Delta-Codec
 # plus 2-bit values, ~2.25 B/entry); "sk1" is the older global top-k at bf16 (6 B/entry).
 # The coordinator picks the decoder from the block magic, so the two sides need no agreement
 # in advance and either can be upgraded first.
-SPARSE_CONTAINER = (os.environ.get("CROWDGPT_SPARSE_CONTAINER", "sk2") or "sk2").strip().lower()
+SPARSE_CONTAINER = (_setting("CROWDGPT_SPARSE_CONTAINER", "sk2") or "sk2").strip().lower()
 if SPARSE_CONTAINER not in ("sk1", "sk2"): SPARSE_CONTAINER = "sk2"
 
 
 def _effective_codec():
     """Which base codec this round uses: explicit local env > server instruction > dense."""
-    if os.environ.get("CROWDGPT_DELTA_CODEC"):
+    if _setting("CROWDGPT_DELTA_CODEC"):
         return DELTA_CODEC
     srv = _SERVER_CODEC.get("codec")
     return srv if srv in ("off", "sparse", "ngd1") else "off"
@@ -1202,15 +1333,15 @@ def _hw_probe_subprocess(timeout_s=None, warm=False):
         return None
     try:
         timeout_s = float(timeout_s if timeout_s is not None
-                          else os.environ.get("CROWDGPT_HW_PROBE_TIMEOUT", "180"))
+                          else _setting("CROWDGPT_HW_PROBE_TIMEOUT", "180"))
     except (TypeError, ValueError):
         timeout_s = 180.0
     cfg = {"warm": bool(warm),
-           "bnb": os.environ.get("CROWDGPT_DISABLE_BNB") != "1",
+           "bnb": _setting("CROWDGPT_DISABLE_BNB") != "1",
            "gpu": _load_saved_gpu_idx() or 0,
            "env": {"PYTORCH_CUDA_ALLOC_CONF":
                        os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
-                   "CROWDGPT_DISABLE_BNB": os.environ.get("CROWDGPT_DISABLE_BNB", "0")}}
+                   "CROWDGPT_DISABLE_BNB": _setting("CROWDGPT_DISABLE_BNB", "0")}}
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONPATH", None)
@@ -1324,7 +1455,7 @@ def _publish_backends(api, data):
 
 def _probe_backends_now(api=None):
     """Child-process probe. Name kept so older call sites keep working."""
-    return hw_probe(refresh=os.environ.get("CROWDGPT_HW_PROBE") == "refresh",
+    return hw_probe(refresh=_setting("CROWDGPT_HW_PROBE") == "refresh",
                     warm=True,
                     publish=(lambda d: _publish_backends(api, d)) if api is not None else None)
 
@@ -1627,20 +1758,19 @@ def get_gpu_list():
 
 def _load_saved_gpu_idx():
     try:
-        if GPU_SELECTION_FILE.exists():
-            v = json.loads(GPU_SELECTION_FILE.read_text()).get("index")
-            if v is not None:
-                return int(v)
-    except Exception:
+        value = _setting("CROWDGPT_GPU_INDEX")
+        if value is not None and int(value) >= 0:
+            return int(value)
+    except (TypeError, ValueError):
         pass
     return None
 
 
 def _save_saved_gpu_idx(idx):
     try:
-        GPU_SELECTION_FILE.write_text(json.dumps({"index": int(idx)}))
-    except Exception:
-        pass
+        _save_setting("gpu_index", int(idx))
+    except (OSError, ValueError):
+        log.warning("Could not save the GPU selection")
 
 
 def _pick_cuda_device(preferred_idx=None):
@@ -1766,7 +1896,7 @@ def _uma_ram_ceiling_gb(idx, total_bytes):
         except Exception: pass
     if not integrated: return None
     share = UMA_VRAM_SHARE_DEFAULT
-    try: share = float(os.environ.get("CROWDGPT_UMA_VRAM_SHARE", share) or share)
+    try: share = float(_setting("CROWDGPT_UMA_VRAM_SHARE", share) or share)
     except Exception: pass
     share = max(0.4, min(1.0, share))
     return total_ram * share / 1024**3
@@ -1789,7 +1919,7 @@ def auto_detect_vram_budget():
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"]).decode().strip()
             total_gb = int(out) / 1024**3
             share = UMA_VRAM_SHARE_DEFAULT
-            try: share = max(0.4, min(1.0, float(os.environ.get("CROWDGPT_UMA_VRAM_SHARE", share) or share)))
+            try: share = max(0.4, min(1.0, float(_setting("CROWDGPT_UMA_VRAM_SHARE", share) or share)))
             except ValueError: pass
             ceiling_gb = total_gb * share
             # Metal's recommended working set is the most the GPU can hold without paging (~78% of RAM).
@@ -1820,10 +1950,10 @@ def apply_vram_override(user_gb=0.0):
     try:
         if user_gb and float(user_gb) > 0: cap, src = float(user_gb), "UI"
         else:
-            v = os.environ.get("CROWDGPT_VRAM_GB", "").strip()
+            v = _setting("CROWDGPT_VRAM_GB", "").strip()
             if v: src = "CROWDGPT_VRAM_GB"
             else:
-                v = os.environ.get("CROWDBPT_VRAM_GB", "").strip()
+                v = _setting("CROWDBPT_VRAM_GB", "").strip()
                 if v: src = "CROWDBPT_VRAM_GB (deprecated)"
             if v and float(v) > 0: cap = float(v)
     except ValueError: pass
@@ -1852,7 +1982,7 @@ def _bnb_optimizer_works():
     global _BNB_SELFTEST
     if _BNB_SELFTEST is not None:
         return _BNB_SELFTEST
-    if os.environ.get("CROWDGPT_DISABLE_BNB") == "1":
+    if _setting("CROWDGPT_DISABLE_BNB") == "1":
         _BNB_SELFTEST = False; return False
     d = _HW_PROBE.get("data")
     if d is not None and isinstance(d.get("bnb8"), bool):
@@ -1902,7 +2032,7 @@ def _rocm_profile():
     return info
 
 def _engram_gpu_enabled(backend, device, bs, sl, u8):
-    if os.environ.get("CROWDGPT_ENGRAM_GPU") != "1":
+    if _setting("CROWDGPT_ENGRAM_GPU") != "1":
         return False
     if backend != "ROCM" or device is None or getattr(device, "type", None) != "cuda":
         return False
@@ -1956,7 +2086,7 @@ def recommend_batch_size(sl=MAX_SEQ_LEN, force_mode=None):
     rocm_cap = 0
     if train_backend == "ROCM":
         try:
-            frac = float(os.environ.get("CROWDGPT_ROCM_VRAM_FRACTION", "0.85"))
+            frac = float(_setting("CROWDGPT_ROCM_VRAM_FRACTION", "0.85"))
             # On unified memory the budget already came from the UMA ceiling
             # (total RAM x CROWDGPT_UMA_VRAM_SHARE, 0.75 by default), so applying the
             # ROCm fraction on top charges the share twice: 0.75 x 0.85 = 0.64 of RAM.
@@ -1965,7 +2095,7 @@ def recommend_batch_size(sl=MAX_SEQ_LEN, force_mode=None):
             if 0.5 <= frac <= 1.0 and not memory_config.get("unified"):
                 budget_gb *= frac
         except (TypeError, ValueError): pass
-        raw_cap = os.environ.get("CROWDGPT_ROCM_BATCH", "").strip()
+        raw_cap = _setting("CROWDGPT_ROCM_BATCH", "").strip()
         if raw_cap:
             try: rocm_cap = max(1, min(8, int(raw_cap)))
             except ValueError: rocm_cap = 0
@@ -2021,13 +2151,8 @@ def _clear_saved_token_if_matches(h):
     if not auth.startswith("Bearer "): return
     token = auth[7:].strip()
     if not token: return
-    try:
-        saved = json.loads(AUTH_TOKEN_FILE.read_text()).get("token")
-    except Exception:
-        return
-    if saved and saved == token:
-        try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
-        except OSError: pass
+    try: _clear_session(token)
+    except (OSError, ValueError): log.warning("Could not clear the saved session")
 
 def _hardware_headers(force_mode=None):
     try: bs = recommend_batch_size(MAX_SEQ_LEN, force_mode=force_mode)
@@ -2077,7 +2202,7 @@ def _hardware_headers(force_mode=None):
         # requires sparse refuses clients that do not advertise it, at /fl/task time, rather
         # than after a 1.3 GB upload it would throw away.
         "X-Client-Delta-Codec": CODEC_CAPABILITY,
-        "X-Client-Device":    DEVICE_ID,
+        "X-Client-Device":    DEVICE_ID or "",
         "X-Client-Compute-Cap": _cc,   # NEW
         "X-Client-Version":   CLIENT_VERSION,
     }
@@ -2106,7 +2231,7 @@ def _doctor_session_probe():
     """Read the saved session without ever returning the token for display."""
     result = {"present": False, "username": None, "server": None, "remember": None, "error": None}
     try:
-        data = json.loads(AUTH_TOKEN_FILE.read_text(encoding="utf-8"))
+        data = _load_session()
         token = data.get("token") if isinstance(data, dict) else None
         if isinstance(token, str) and token.strip():
             result.update({
@@ -2116,9 +2241,7 @@ def _doctor_session_probe():
                 "remember": data.get("remember"),
             })
             return result, token
-        result["error"] = "auth file has no usable token"
-    except FileNotFoundError:
-        pass
+        if data: result["error"] = "saved session has no usable token"
     except Exception as exc:
         result["error"] = type(exc).__name__
     return result, None
@@ -2437,7 +2560,7 @@ def _cohort_predegrade(cc_bs, bs_est):
     except (TypeError, ValueError): return False
 
 def _optim_offload_mode():
-    v = (os.environ.get("CROWDGPT_OPTIM_OFFLOAD", "auto") or "auto").strip().lower()
+    v = (_setting("CROWDGPT_OPTIM_OFFLOAD", "auto") or "auto").strip().lower()
     return v if v in ("auto", "0", "1") else "auto"
 
 def _optim_offload_host_bytes():
@@ -2474,7 +2597,7 @@ def _optim_offload_ok(backend_name, device, optim_mode, emit=None):
 def _plan_placement(device, backend_name, budget_gb, bs=1, sl=MAX_SEQ_LEN,
                     u8=False, loss_chunk=LOSS_CHUNK, act_bytes=None, offload=False):
     if backend_name == "ROCM":
-        try: rocm_chunk = max(64, min(512, int(os.environ.get("CROWDGPT_ROCM_LOSS_CHUNK", "128"))))
+        try: rocm_chunk = max(64, min(512, int(_setting("CROWDGPT_ROCM_LOSS_CHUNK", "128"))))
         except ValueError: rocm_chunk = 128
         loss_chunk = min(loss_chunk, rocm_chunk)
     if device is None or device.type == "cpu": return False, 0, loss_chunk
@@ -2555,7 +2678,7 @@ class GroupedQueryAttention(nn.Module):
         gk = {"enable_gqa": True} if gqa else {}
         if _is_directml(q): o = F.scaled_dot_product_attention(q.contiguous().cpu(), k.contiguous().cpu(), v.contiguous().cpu(), is_causal=True, **gk).to(q.device)
         elif q.device.type == 'cuda' and getattr(torch.version, 'hip', None):
-            if os.environ.get('CROWDGPT_ROCM_SDPA', _rocm_sdpa_default()) != '0':
+            if _setting('CROWDGPT_ROCM_SDPA', _rocm_sdpa_default()) != '0':
                 try: o = F.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=True, **gk)
                 except RuntimeError as exc:
                     if _is_oom(exc): raise
@@ -3399,7 +3522,7 @@ def prefetch_latest_hf_weights(se=None, emit=None):
     a task, so it cannot reserve a pool slot that this client will not train.
     """
     try:
-        if os.environ.get("CROWDGPT_PREFETCH", "1") == "0": return
+        if _setting("CROWDGPT_PREFETCH", "1") == "0": return
         if se is not None and not _wait_for_upload(se): return     # let the delta upload finish first
         r = requests.get(f"https://huggingface.co/api/models/{HF_MODEL_REPO_ID}", timeout=15)
         if not r.ok: return
@@ -3571,7 +3694,7 @@ def _sha256_file(path, piece=8 * 1024 * 1024):
 def orchestrator_urls(default=None):
     """The primary URL plus CROWDGPT_ORCHESTRATORS (comma-separated), in order, without duplicates."""
     urls = [str(default or DEFAULT_SERVER).rstrip("/")]
-    for item in (os.environ.get("CROWDGPT_ORCHESTRATORS") or "").split(","):
+    for item in (_setting("CROWDGPT_ORCHESTRATORS") or "").split(","):
         item = item.strip().rstrip("/")
         if item and item not in urls: urls.append(item)
     return urls
@@ -3703,7 +3826,7 @@ def _mtp_config():
     if not _MTP["loaded"]:
         try:
             import crowd_mtp
-            _MTP["cfg"] = crowd_mtp.config_from_env()
+            _MTP["cfg"] = crowd_mtp.config_from_env(_settings_env())
         except Exception as exc:
             # A broken import must not stop a volunteer training next-token only.
             print(f"⚠️ MTP disabled ({exc})", flush=True)
@@ -3754,7 +3877,7 @@ def _build_model(bn, device, iw, ie, emit, bs=1, sl=MAX_SEQ_LEN,
 
 def _paradigm_name():
     """The v2 paradigm this run selected, or "" for the stock backprop path."""
-    return (os.environ.get("CROWDGPT_PARADIGM", "") or "").strip().lower()
+    return (_setting("CROWDGPT_PARADIGM", "") or "").strip().lower()
 
 
 def _attach_paradigm(model, emit=None):
@@ -3771,12 +3894,12 @@ def _attach_paradigm(model, emit=None):
         import crowd_paradigm as cp
         par = cp.select(
             name,
-            solo_modules=int(os.environ.get("CROWDGPT_SOLO_MODULES", "2") or 2),
-            relora_rank=int(os.environ.get("CROWDGPT_RELORA_RANK", "8") or 8),
-            mosaic_slices=int(os.environ.get("CROWDGPT_MOSAIC_SLICES", "2") or 2),
-            mosaic_local_steps=int(os.environ.get("CROWDGPT_MOSAIC_LOCAL_STEPS") or cp.ParadigmConfig.mosaic_local_steps),
-            dust_population=int(os.environ.get("CROWDGPT_DUST_POPULATION", "16") or 16),
-            dust_sigma=float(os.environ.get("CROWDGPT_DUST_SIGMA", "0.01") or 0.01),
+            solo_modules=int(_setting("CROWDGPT_SOLO_MODULES", "2") or 2),
+            relora_rank=int(_setting("CROWDGPT_RELORA_RANK", "8") or 8),
+            mosaic_slices=int(_setting("CROWDGPT_MOSAIC_SLICES", "2") or 2),
+            mosaic_local_steps=int(_setting("CROWDGPT_MOSAIC_LOCAL_STEPS") or cp.ParadigmConfig.mosaic_local_steps),
+            dust_population=int(_setting("CROWDGPT_DUST_POPULATION", "16") or 16),
+            dust_sigma=float(_setting("CROWDGPT_DUST_SIGMA", "0.01") or 0.01),
         )
         info = par.attach(model)
     except Exception as exc:
@@ -4005,8 +4128,8 @@ def _sparse_config(frac=None):
     if key is not None:
         try: cfg = crowd_sparse.SparseConfig(frac=key, error_feedback=True)
         except (TypeError, ValueError): cfg = crowd_sparse.SparseConfig()
-    elif os.environ.get("CROWDGPT_DELTA_CODEC"):
-        cfg = crowd_sparse.config_from_env()
+    elif _setting("CROWDGPT_DELTA_CODEC"):
+        cfg = crowd_sparse.config_from_env(_settings_env())
     else:
         cfg = crowd_sparse.SparseConfig()
     if cfg is not None:
@@ -4191,9 +4314,9 @@ def _engram_sparse_delta(table, iew_bf16, frac=None, chunk=32768):
     for i in range(0, n, chunk): rn[i:i + chunk] = (table[i:i + chunk] - ref[i:i + chunk].float()).abs().sum(dim=1)
     max_frac = frac
     if max_frac is None:
-        try: max_frac = float(os.environ.get("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", "0.10"))
+        try: max_frac = float(_setting("CROWDGPT_ENGRAM_DELTA_MAX_FRAC", "0.10"))
         except (TypeError, ValueError): max_frac = 0.10
-    try: mass_frac = float(os.environ.get("CROWDGPT_ENGRAM_DELTA_MASS", "0.995"))
+    try: mass_frac = float(_setting("CROWDGPT_ENGRAM_DELTA_MASS", "0.995"))
     except (TypeError, ValueError): mass_frac = 0.995
     ai, covered, omitted = _engram_select_rows(rn, max_frac=max_frac, mass_frac=mass_frac)
     if len(ai) == 0: return np.array([], dtype=np.uint32), np.array([], dtype=np.uint16)
@@ -4297,7 +4420,7 @@ def _pick_autocast(backend):
     return False, None
 
 def _cpu_calibration_batch(x, y, full_sl):
-    try: limit = int(os.environ.get("CROWDGPT_CPU_CAL_TOKENS", "32"))
+    try: limit = int(_setting("CROWDGPT_CPU_CAL_TOKENS", "32"))
     except (TypeError, ValueError): limit = 32
     limit = max(8, min(128, limit)); step_sl = max(1, min(int(full_sl), int(x.shape[1]), int(y.shape[1]), limit))
     return x[:, :step_sl].contiguous(), y[:, :step_sl].contiguous(), step_sl
@@ -4479,11 +4602,11 @@ def _upload_delta_file(srv, h, delta_path, delta_size, meta, emit, se):
     return accepted
 
 def _activity_pause_enabled():
-    return os.environ.get("CROWDGPT_ACTIVITY_PAUSE", "1").strip().lower() not in ("0", "false", "no", "off")
+    return _setting("CROWDGPT_ACTIVITY_PAUSE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 def _activity_env_float(name, default, minv):
     try:
-        v = float((os.environ.get(name, "") or "").strip() or default)
+        v = float((_setting(name, "") or "").strip() or default)
     except (TypeError, ValueError):
         v = float(default)
     return max(v, minv)
@@ -4811,7 +4934,7 @@ def run_single_round_wrapper(srv, at, se, emit):
         else:
             rh = max(0.1, rs.get("max_round_hours", 2.0) - rs.get("round_elapsed_hours", 0))
             eta_elapsed = time.time() - cs_
-            if model.main_device.type == 'cpu': eta_elapsed *= (sl / max(1, min(sl, int(os.environ.get("CROWDGPT_CPU_CAL_TOKENS", "32")))))
+            if model.main_device.type == 'cpu': eta_elapsed *= (sl / max(1, min(sl, int(_setting("CROWDGPT_CPU_CAL_TOKENS", "32")))))
             remaining = max(60, (rh * 3600) - eta_elapsed - (UPLOAD_BUFFER_MIN * 60)); dl = time.time() + remaining
             target_micro_steps = micro_step + int(remaining / max(eta_elapsed / max(1, micro_step), 0.001)) if micro_step > 0 else 1000
         emit('status', 'training'); last_stats_emit = 0.0
@@ -4884,7 +5007,7 @@ def run_single_round_wrapper(srv, at, se, emit):
 
         submit_extra = {
             "paradigm": _paradigm_name() or "backprop",
-            "dilocoInner": int(os.environ.get("CROWDGPT_DILOCO_INNER", "0") or 0),
+            "dilocoInner": int(_setting("CROWDGPT_DILOCO_INNER", "0") or 0),
             "crossCheckUsed": cohort_mode,
             "actualSeed": int(cc_seed) if (cohort_mode and cc_seed is not None) else None,
             "actualSteps": int(micro_step),
@@ -4898,7 +5021,7 @@ def run_single_round_wrapper(srv, at, se, emit):
         _codec_want = _effective_codec()
         # A local CROWDGPT_DELTA_CODEC decides everything, including the fraction; otherwise the
         # server's sparsity applies. Passing None here is "no fraction given", not "no sparse".
-        _frac = None if os.environ.get("CROWDGPT_DELTA_CODEC") else _SERVER_CODEC.get("frac")
+        _frac = None if _setting("CROWDGPT_DELTA_CODEC") else _SERVER_CODEC.get("frac")
         _sparse_cfg = _sparse_config(_frac) if _codec_want == "sparse" else None
         _codec = ("sparse" if _sparse_cfg is not None
                   else ("ngd1" if (_codec_want == "ngd1" and not has_engram) else "off"))
@@ -4968,7 +5091,7 @@ def _gpu_preflight(vram_gb, se, emit):
     if train_backend not in ("CUDA", "ROCM"): return True
     try:
         if not torch.cuda.is_available(): return True
-        need = float(os.environ.get("CROWDGPT_MIN_FREE_VRAM_GB", "1.0") or 1.0)
+        need = float(_setting("CROWDGPT_MIN_FREE_VRAM_GB", "1.0") or 1.0)
     except Exception: return True
     if need <= 0: return True
     waited = False; last_log = 0.0
@@ -5047,7 +5170,7 @@ class PywebviewSink:
 class Api:
     def __init__(self):
         self.window = None; self.stop_event = threading.Event(); self.thread = None; self._activity_monitor = None
-        self.auth_token = None; self.username = None; self.server_url = DEFAULT_SERVER
+        self.auth_token = None; self.username = None; self.server_url = _configured_server()
         self._lp = 0.0
         self._ui_ready = threading.Event()
         # v2.5: a saved session is used ONLY if "Remember me" was ticked, or if we just restarted because of an update
@@ -5055,25 +5178,19 @@ class Api:
         self._saved = None
         self._resume = os.environ.pop("CROWDGPT_RESUME_TRAINING", "") == "1"
         try:
-            if AUTH_TOKEN_FILE.exists():
-                j = json.loads(AUTH_TOKEN_FILE.read_text())
-                if j.get("token") and (j.get("remember") or self._resume):
-                    self._saved = {"token": j["token"], "username": j.get("username"), "server": j.get("server"), "remember": bool(j.get("remember"))}
-                else:
-                    AUTH_TOKEN_FILE.unlink(missing_ok=True)
-        except Exception: pass
-        self._backend_file = CHECKPOINT_DIR / "selected_backend.json"; saved = None
-        try:
-            if self._backend_file.exists(): saved = json.loads(self._backend_file.read_text()).get("backend")
-        except Exception: pass
-        # Lazy: no accelerator probing on the UI thread. The verdict comes from a
-        # child process (hw_probe) plus a disk cache, so the window paints instantly.
-        self.selected_backend = saved or "auto"
+            session = _load_session()
+            if session.get("token") and (session.get("remember") or self._resume):
+                self._saved = session
+            elif session:
+                _clear_session(session.get("token"))
+        except (OSError, ValueError):
+            log.warning("Could not read the saved session")
+        self.selected_backend = _setting("CROWDGPT_BACKEND") or "auto"
         self._initial_backend = self.selected_backend
-        self._vram_file = CHECKPOINT_DIR / "selected_vram.json"; self.vram_gb = 0.0
         try:
-            if self._vram_file.exists(): self.vram_gb = max(0.0, float(json.loads(self._vram_file.read_text()).get("vram_gb", 0) or 0))
-        except Exception: pass
+            self.vram_gb = max(0.0, float(_setting("CROWDGPT_VRAM_GB") or 0))
+        except (TypeError, ValueError):
+            self.vram_gb = 0.0
 
     _sinks = ()  # class default: an Api built with __new__ (tests) has no sinks
     max_rounds = 0  # the web entry point sets it from --rounds; 0 = no cap
@@ -5156,15 +5273,15 @@ class Api:
         try: gb = max(0.0, float(gb))
         except (TypeError, ValueError): gb = 0.0
         self.vram_gb = gb
-        try: self._vram_file.write_text(json.dumps({"vram_gb": gb}))
-        except Exception: pass
+        try: _save_setting("vram_gb", gb)
+        except (OSError, ValueError): log.warning("Could not save the VRAM limit")
         apply_vram_override(gb); busy = self.thread is not None and self.thread.is_alive()
         self.emit('log', f"VRAM limit: {'Auto' if gb <= 0 else f'{gb:g} GB'}" + (" (applies from the next round)" if busy else ""))
 
     def set_backend(self, backend_name):
         self.selected_backend = backend_name
-        try: self._backend_file.write_text(json.dumps({"backend": backend_name}))
-        except Exception: pass
+        try: _save_setting("backend", backend_name)
+        except (OSError, ValueError): log.warning("Could not save the backend")
         self.get_backends()
         if self.thread and self.thread.is_alive(): self.stop_event.set()
 
@@ -5196,8 +5313,8 @@ class Api:
 
     def login_anon(self):
         self.auth_token = None; self.username = "anonymous"
-        try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
-        except Exception: pass
+        try: _clear_session()
+        except (OSError, ValueError): log.warning("Could not clear the saved session")
         self.emit('login_success', {'username': 'anonymous'})
 
     def _stop_activity_monitor(self):
@@ -5265,8 +5382,8 @@ class Api:
         self.stop_event.set()                                      # stops training after the current step; a new login can't start until it has ended
         self._stop_activity_monitor()
         self.auth_token = None; self.username = None
-        try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
-        except Exception: pass
+        try: _clear_session()
+        except (OSError, ValueError): log.warning("Could not clear the saved session")
         self.emit('log', "Logged out.")
         self.emit('logged_out', {})
     def _check_updates_between_rounds(self):
@@ -5290,9 +5407,8 @@ class Api:
             self.emit('log', f"{'='*40}\nStarting Round Cycle #{round_count}\n{'='*40}")
             try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self.emit)
             except AuthRejected:
+                _clear_saved_token_if_matches({"Authorization": f"Bearer {self.auth_token}"})
                 self.auth_token = None; self.emit('status', 'idle'); self.emit('log', "🔒 Session expired — please log in again.")
-                try: AUTH_TOKEN_FILE.unlink(missing_ok=True)
-                except Exception: pass
                 self.emit('logged_out', {}); break
             except CoordinatorRejected as e:
                 if e.status == 426:
@@ -5942,8 +6058,10 @@ _HEADLESS_EXIT_MESSAGES = {
     6: "The coordinator rejected this client's architecture.",
 }
 
-def render_client_html(template):
-    """Fill client.html's logo and version placeholders."""
+def render_client_html(template, server=None):
+    """Fill the dashboard template with release metadata and the selected coordinator."""
+    if server is not None:
+        template = template.replace(f'value="{DEFAULT_SERVER}"', f'value="{_html_escape(server)}"')
     return template.replace("__LOGO__", LOGO_URI_LIGHT).replace("__LOGO_DARK__", LOGO_URI_DARK).replace("__VERSION__", CLIENT_VERSION).replace("__UPDATE_MODE__", _update_mode())
 
 def _import_crowd_web():
@@ -5957,35 +6075,34 @@ def _import_crowd_web():
 
 def parse_args():
     p = argparse.ArgumentParser(prog="client.py", description="CrowdGPT client. Runs GUI by default; use --headless for SSH/servers.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("--headless", action="store_true", help="no window; train in the terminal")
+    p.add_argument("--headless", action="store_true", default=_flag("CROWDGPT_HEADLESS"), help="no window; train in the terminal")
     p.add_argument("--register", action="store_true", help="create an account, save the session, and exit")
     p.add_argument("--login", action="store_true", help="log in with --user, save the session, and exit")
-    p.add_argument("--server", default=DEFAULT_SERVER, help="coordinator URL")
-    p.add_argument("--user", default=None, help="username")
+    p.add_argument("--server", default=_configured_server(), help="coordinator URL")
+    p.add_argument("--user", default=_setting("CROWDGPT_USER") or None, help="username")
     p.add_argument("--email", default=None, help="email for --register (or env CROWDGPT_EMAIL)")
     p.add_argument("--password", default=None, help="password (or env CROWDGPT_PASSWORD)")
     p.add_argument("--token", default=None, help="auth token (or env CROWDGPT_TOKEN)")
     p.add_argument("--anon", action="store_true", help="train without an account")
     p.add_argument("--backend", default=None, choices=["auto", "cpu", "cuda", "rocm", "mps", "xpu", "directml"])
-    p.add_argument("--vram-gb", type=float, default=0.0)
-    p.add_argument("--rounds", type=int, default=0)
-    p.add_argument("--no-tokenizer", action="store_true")
-    p.add_argument("--no-update", action="store_true")
-    p.add_argument("--no-engram", action="store_true")
-    p.add_argument("--paradigm", default=os.environ.get("CROWDGPT_PARADIGM", ""),
+    p.add_argument("--vram-gb", type=float, default=None)
+    p.add_argument("--rounds", type=int, default=_setting("CROWDGPT_ROUNDS") or "0")
+    p.add_argument("--no-tokenizer", action="store_true", default=_flag("CROWDGPT_NO_TOKENIZER"))
+    p.add_argument("--no-update", action="store_true", default=_flag("CROWDGPT_NO_UPDATE"))
+    p.add_argument("--no-engram", action="store_true", default=_flag("CROWDGPT_NO_ENGRAM"))
+    p.add_argument("--paradigm", default=None,
                    choices=("", "backprop", "solo", "relora", "dust", "mosaic"),
                    help="v2 training paradigm (default backprop; per-paradigm knobs are env vars)")
-    p.add_argument("--diloco-inner", type=int,
-                   default=int(os.environ.get("CROWDGPT_DILOCO_INNER", "0") or 0),
+    p.add_argument("--diloco-inner", type=int, default=None,
                    help="DiLoCo inner steps per outer round (0 = sync every round, v1 behaviour)")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--debug", action="store_true")
-    p.add_argument("--tui", action="store_true", help="force the full-screen terminal dashboard in headless mode")
-    p.add_argument("--no-tui", action="store_true", help="use plain log lines instead of the dashboard")
+    p.add_argument("--debug", action="store_true", default=_flag("CROWDGPT_DEBUG"))
+    p.add_argument("--tui", action="store_true", default=_flag("CROWDGPT_TUI"), help="force the full-screen terminal dashboard in headless mode")
+    p.add_argument("--no-tui", action="store_true", default=_flag("CROWDGPT_NO_TUI"), help="use plain log lines instead of the dashboard")
     p.add_argument("--doctor", action="store_true", help="run read-only environment diagnostics and exit")
     p.add_argument("--json", action="store_true", help="with --doctor, print the report as JSON")
-    p.add_argument("--web", action="store_true", help="serve the client UI over HTTP")
-    p.add_argument("--no-browser", action="store_true", help="with --web on a desktop, don't open the browser")
+    p.add_argument("--web", action="store_true", default=_flag("CROWDGPT_WEB"), help="serve the client UI over HTTP")
+    p.add_argument("--no-browser", action="store_true", default=_flag("CROWDGPT_NO_BROWSER"), help="with --web on a desktop, don't open the browser")
     p.add_argument("--web-autostart", action=argparse.BooleanOptionalAction, default=None,
                    help="with --web, start training after login (or env CROWDGPT_WEB_AUTOSTART; default on with --headless)")
     p.add_argument("--web-host", default=None, help="web UI bind address (or env CROWDGPT_WEB_HOST; default 127.0.0.1)")
@@ -5994,8 +6111,12 @@ def parse_args():
     p.add_argument("--web-token", default=None, help="fixed web UI token, 16+ characters (or env CROWDGPT_WEB_TOKEN)")
     p.add_argument("--version", action="version", version=f"crowdgpt-client {CLIENT_VERSION}")
     args = p.parse_args()
-    if getattr(args, "paradigm", ""): os.environ["CROWDGPT_PARADIGM"] = str(args.paradigm)
-    os.environ["CROWDGPT_DILOCO_INNER"] = str(int(getattr(args, "diloco_inner", 0) or 0))
+    for name in ("paradigm", "diloco_inner"):
+        key = "CROWDGPT_" + name.upper()
+        _CLI_OPTIONS.pop(key, None)
+        value = getattr(args, name)
+        if value is not None:
+            _CLI_OPTIONS[key] = str(value)
     if args.json and not args.doctor:
         p.error("--json requires --doctor")
     return args
@@ -6053,11 +6174,9 @@ def run_headless(args):
     if _tui_enabled(args):
         try:
             username = args.user
-            if not username and AUTH_TOKEN_FILE.exists():
-                try:
-                    username = json.loads(AUTH_TOKEN_FILE.read_text()).get("username")
-                except Exception:
-                    username = None  # corrupt token file; normal auth handling will decide
+            if not username:
+                try: username = _load_session().get("username")
+                except (OSError, ValueError): pass
             dashboard = TerminalDashboard()
             if getattr(getattr(dashboard, "console", None), "legacy_windows", False) and not getattr(args, "tui", False):
                 log.warning("Legacy Windows console detected; using plain logs. Use Windows Terminal or enable VT processing for the dashboard.")
@@ -6092,7 +6211,7 @@ def run_headless(args):
 
 def _run_headless(args, emit, dashboard=None, control=None):
     control = control or HeadlessRunControl(dashboard)
-    password = args.password or os.environ.get("CROWDGPT_PASSWORD"); token = args.token or os.environ.get("CROWDGPT_TOKEN")
+    password = args.password or _setting("CROWDGPT_PASSWORD"); token = args.token or _setting("CROWDGPT_TOKEN")
     if args.anon: auth_token = None
     elif token: auth_token = token
     elif args.user and password:
@@ -6104,24 +6223,20 @@ def _run_headless(args, emit, dashboard=None, control=None):
     else:
         auth_token = None
         try:
-            if AUTH_TOKEN_FILE.exists():
-                saved = json.loads(AUTH_TOKEN_FILE.read_text())
-                saved_server = (saved.get("server") or "").rstrip("/")
-                if saved_server and saved_server == args.server.rstrip("/"):
-                    auth_token = saved.get("token")
-        except Exception: pass
-        if not auth_token:
+            saved = _load_session()
+            saved_server = (saved.get("server") or "").rstrip("/")
+            if saved_server and saved_server == args.server.rstrip("/"):
+                auth_token = saved.get("token")
+        except (OSError, ValueError):
+            pass
+        if not auth_token and not _flag("CROWDGPT_ANON"):
             log.error("[auth] no saved session for this server; run --login, --register or pass --user/--password.")
             return 2
 
     selected = args.backend if args.backend and args.backend != "auto" else None
-    if selected is None:
-        bf = CHECKPOINT_DIR / "selected_backend.json"
-        try:
-            if bf.exists():
-                saved = json.loads(bf.read_text()).get("backend")
-                if saved and get_available_backends().get(saved, False): selected = saved
-        except Exception: pass
+    if args.backend is None:
+        saved = _setting("CROWDGPT_BACKEND")
+        if saved and get_available_backends().get(saved, False): selected = saved
     if selected is None: selected = get_best_default_backend()
 
     try: _do_backend_setup(selected, args.vram_gb, emit)
@@ -6187,7 +6302,7 @@ def _start_stall_watchdog(limit_s: float = 8.0):
     checkpoints/stall_trace.log. faulthandler's timer runs in C and needs no GIL, so it fires even then.
     A heartbeat thread re-arms it every second; CROWDGPT_STALL_TRACE=0 disables it."""
     global _STALL_FH
-    if os.environ.get("CROWDGPT_STALL_TRACE", "1") == "0": return
+    if _setting("CROWDGPT_STALL_TRACE", "1") == "0": return
     try:
         import faulthandler
         CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
@@ -6208,7 +6323,7 @@ def _prewarm_gpu(api):
     thread — holds the GIL through CUDA init / PTX JIT and freezes the WinForms
     pump. The child fills the shared on-disk kernel cache, so this process's
     later CUDA init is fast. CROWDGPT_PREWARM_GPU=0 disables it."""
-    if os.environ.get("CROWDGPT_PREWARM_GPU", "1") == "0":
+    if _setting("CROWDGPT_PREWARM_GPU", "1") == "0":
         return
     if _GUI_MODE:
         hw_probe(warm=True)
@@ -6266,14 +6381,16 @@ def _apply_cli_settings(api, args):
     api.max_rounds = args.rounds if args.rounds and args.rounds > 0 else 0
     api.no_update = bool(args.no_update)
     if args.backend: api.selected_backend = args.backend
-    if args.vram_gb > 0: api.vram_gb = args.vram_gb
+    if args.vram_gb is not None: api.vram_gb = args.vram_gb
 
 def run_web(args, stop_event=None):
     """Serve the client UI over HTTP until SIGINT/SIGTERM (or stop_event), then stop training, wait
     for it and its upload, and stop the server. CLI credentials log in; training starts only with autostart."""
     cw = _import_crowd_web()
-    try: cfg, token = cw.prepare_web(args, os.environ, WEB_TOKEN_FILE)
-    except ValueError as e: log.error(f"[web] {e}"); return 2
+    try:
+        cfg = cw.resolve_web_config(args, _settings_env())
+        token = (cfg.token or _web_access_token()) if cw.auth_required(cfg.auth, cfg.host) else None
+    except (OSError, ValueError) as e: log.error(f"[web] {e}"); return 2
     html_template = _load_client_html_template()
     if html_template is None: return 4
 
@@ -6281,8 +6398,11 @@ def run_web(args, stop_event=None):
     api = Api(); _apply_cli_settings(api, args)
     if not args.no_tokenizer: start_tokenizer_loader()
     _start_stall_watchdog()
-    server, open_url = cw.start_web(api, cfg, token, render_client_html(html_template),
-                                    (cw.cli_credentials(args, os.environ), api._saved, do_login))
+    credentials = cw.cli_credentials(args, _settings_env())
+    if not cw._saved_for_server(api._saved, args.server) and not credentials["token"] and not credentials["user"]:
+        credentials["anon"] = credentials["anon"] or _flag("CROWDGPT_ANON")
+    server, open_url = cw.start_web(api, cfg, token, render_client_html(html_template, api.server_url),
+                                    (credentials, api._saved, do_login))
     _start_hw_warmup(api, not (args.no_update or args.headless))  # headless: main() already checked
     _open_web_browser(args, open_url)
 
@@ -6304,7 +6424,7 @@ def _start_ui_health_watchdog(window, html_getter, api):
     """Linux/WebKitGTK: the web process can die or lose its surface after hours (the window turns white and
     stays white). Probe the page every few seconds; two failed probes in a row reload it and restore the
     dashboard state. CROWDGPT_UI_WATCHDOG=0 disables it."""
-    if not sys.platform.startswith("linux") or os.environ.get("CROWDGPT_UI_WATCHDOG", "1") == "0": return
+    if not sys.platform.startswith("linux") or _setting("CROWDGPT_UI_WATCHDOG", "1") == "0": return
     def _probe():
         box = {}
         def _run():
@@ -6390,13 +6510,14 @@ def run_gui(args):
         pass
     _load_hw_cache()
     api = Api()
+    _apply_cli_settings(api, args)
     _start_stall_watchdog()
     kwargs = {"js_api": api, "width": 1000, "height": 720, "min_size": (320, 240)}
 
     html_template = _load_client_html_template()
     if html_template is None: return 4
 
-    html_out = render_client_html(html_template)
+    html_out = render_client_html(html_template, api.server_url)
     window = _create_window_safe("CrowdGPT", html_out, kwargs); api.window = window
     api._add_sink(PywebviewSink(window, api._ui_ready))
     _start_ui_health_watchdog(window, lambda: html_out, api)
@@ -6461,8 +6582,8 @@ _REGISTER_ERRORS = {
 
 def run_register(args):
     username = (args.user or "").strip()
-    email = (getattr(args, "email", None) or os.environ.get("CROWDGPT_EMAIL") or "").strip()
-    password = args.password or os.environ.get("CROWDGPT_PASSWORD")
+    email = (getattr(args, "email", None) or _setting("CROWDGPT_EMAIL") or "").strip()
+    password = args.password or _setting("CROWDGPT_PASSWORD")
     if not username:
         log.error("Registration needs --user.")
         return 2
@@ -6507,7 +6628,7 @@ def run_register(args):
 
 def run_login(args):
     username = (args.user or "").strip()
-    password = args.password or os.environ.get("CROWDGPT_PASSWORD")
+    password = args.password or _setting("CROWDGPT_PASSWORD")
     if not username:
         log.error("Login needs --user.")
         return 2
@@ -6543,6 +6664,11 @@ if __name__ == "__main__":
 
     if args.doctor:
         sys.exit(run_doctor(args))
+    try:
+        _initialize_runtime()
+    except (OSError, ValueError) as exc:
+        log.error("Could not initialize %s (%s). Check the installation state.", CONFIG_FILE, type(exc).__name__)
+        sys.exit(4)
     if args.register:
         sys.exit(run_register(args))
     if args.login:

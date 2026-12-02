@@ -23,12 +23,12 @@ except ImportError:
 @unittest.skipIf(shutil.which("bash") is None, "needs bash")
 class EntrypointWebTest(unittest.TestCase):
     def run_entrypoint(self, extra_env):
-        """Run the entrypoint as non-root and return the args it passes to python."""
+        """Run the entrypoint as non-root and capture the args and web setting."""
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp, "bin")
             bindir.mkdir()
             fake = bindir / "python"
-            fake.write_text('#!/bin/sh\nfor a in "$@"; do echo "$a"; done\n')
+            fake.write_text('#!/bin/sh\nprintf "%s\\n" "${CROWDGPT_WEB:-}" "$@"\n')
             fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
             env = {
                 "PATH": f"{bindir}:/usr/bin:/bin",
@@ -43,15 +43,17 @@ class EntrypointWebTest(unittest.TestCase):
                 ["bash", str(ENTRYPOINT)], env=env, capture_output=True,
                 text=True, timeout=30, check=True,
             )
-            return out.stdout.split()
+            web, *args = out.stdout.splitlines()
+            return web, args
 
-    def test_web_flag_adds_web_and_no_tui(self):
-        args = self.run_entrypoint({"CROWDGPT_WEB": "1"})
-        self.assertIn("--web", args)
-        self.assertIn("--no-tui", args)
+    def test_web_setting_reaches_client(self):
+        web, args = self.run_entrypoint({"CROWDGPT_WEB": "1"})
+        self.assertEqual(web, "1")
+        self.assertEqual(args, ["client.py", "--headless"])
 
     def test_web_off_by_default(self):
-        args = self.run_entrypoint({})
+        web, args = self.run_entrypoint({})
+        self.assertEqual(web, "")
         self.assertEqual(args[:2], ["client.py", "--headless"])
         self.assertNotIn("--web", args)
         self.assertNotIn("--no-tui", args)

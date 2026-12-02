@@ -4,10 +4,7 @@ Drives the real Api paths that touch the auth token into a bound WebSink and sca
 
     python -m unittest discover -s tests -v
 """
-import tempfile
-import threading
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import crowd_web as cw
@@ -31,31 +28,28 @@ class NoTokenInEvents(unittest.TestCase):
         self.sink = cw.WebSink(queue_size=1024)
         self.sink.bind(self.lt.loop)
         self.q = self.lt.run(_subscribe(self.sink))
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
         for patcher in (
             mock.patch("builtins.print"),
-            mock.patch.object(client, "AUTH_TOKEN_FILE", self.tmp / "auth_token.json"),
+            mock.patch.object(client, "_load_session", return_value={}),
+            mock.patch.object(client, "_clear_session"),
+            mock.patch.object(client, "_save_setting"),
             mock.patch.object(client, "_save_auth_token"),
             mock.patch.object(client, "do_login", return_value=(AUTH_MARKER, None)),
             mock.patch.object(client, "get_available_backends", return_value={"cpu": True}),
             mock.patch.object(client, "get_gpu_list", return_value=[]),
             mock.patch.object(client, "_load_saved_gpu_idx", return_value=None),
             mock.patch.object(client, "apply_vram_override"),
+            mock.patch.object(client, "probe_backends_async"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.api = self._api()
 
     def _api(self):
-        api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no files
-        api._lp = 0.0
-        api.stop_event, api.thread, api._activity_monitor = threading.Event(), None, None
+        api = client.Api()
         api.auth_token, api.username, api.server_url = None, None, "https://coord.example"
         api.selected_backend, api.vram_gb = "cpu", 0.0
-        api._vram_file = self.tmp / "selected_vram.json"
-        api._ui_ready, api._resume = threading.Event(), False
+        api._resume = False
         api._saved = {"token": AUTH_MARKER, "username": "alice", "server": api.server_url, "remember": True}
         api._add_sink(self.sink)
         return api

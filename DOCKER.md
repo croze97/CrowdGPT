@@ -4,8 +4,7 @@ The Docker setup runs `client.py` in `--headless` mode with an unprivileged user
 
 - **Application code** lives inside the image at `/app`. Rebuilding the image updates the code immediately.
 - **Persistent state** lives in the `crowdgpt-data` volume mounted at `/data` (`/app/checkpoints` is symlinked to `/data/checkpoints`), preserving:
-  - `checkpoints/auth_token.json` and `checkpoints/device_id.json`
-  - `checkpoints/selected_backend.json` and `checkpoints/selected_vram.json`
+  - `config.json` (saved preferences, device identity, and session)
   - `checkpoints/hf_weights/` (content-addressed model & engram weights)
   - Hugging Face, Torch, CUDA, MIOpen, and SYCL caches
 
@@ -136,7 +135,7 @@ TORCH_INDEX=https://download.pytorch.org/whl/rocm6.4
 
 By default, the container trains **anonymously** when no credentials or saved session are found.
 
-### Option A — Register or log in interactively (saves token to `/data/checkpoints/auth_token.json`)
+### Option A — Register or log in interactively (saves token to `/data/config.json`)
 
 ```bash
 ./docker/run.sh auto run --rm crowdgpt \
@@ -214,14 +213,11 @@ The Compose file uses host networking, so `CROWDGPT_WEB_HOST` is an address of t
 
 ### The token
 
-- It is generated on first start and saved in `/data/checkpoints/web_token` (owner-only, `0600`), so it survives rebuilds.
+- It is generated on first start and saved in `local_web_token` in `/data/config.json` (owner-only, `0600`), so it survives rebuilds.
 - The log line `[web] open http://…/?token=…` is a ready-to-click link. Opening it stores the token in a cookie and drops it from the address bar.
 - Scripts can send it as `Authorization: Bearer <token>`.
-- **Rotate it:** delete the file and restart, or set `CROWDGPT_WEB_TOKEN`:
-  ```bash
-  ./docker/run.sh auto exec crowdgpt rm /data/checkpoints/web_token
-  ./docker/run.sh auto restart
-  ```
+- **Rotate it:** stop the service, remove the `local_web_token` field from `config.json`, then
+  restart. You can also set `CROWDGPT_WEB_TOKEN` to supply a replacement.
 
 `/healthz` answers without a token; the Compose healthcheck uses it.
 

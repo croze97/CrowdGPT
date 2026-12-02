@@ -526,14 +526,14 @@ class UploadHandOver(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="crowdgpt-upload-", dir=_TMP))
         self.delta = self.dir / "delta-this-round.gz"; self.delta.write_bytes(b"delta")
-        self.token_file = self.dir / "auth_token.json"; self.token_file.write_text('{"token": "tok"}')
+        self.token_file = self.dir / "auth_token.json"; self.token_file.write_text('{"session": {"token": "tok", "remember": true}}')
         self.se = threading.Event(); self.emit = _Events()
         self.hb = client.HeartbeatManager(SERVER, {}, 1, self.se, self.emit)  # not started: _reject() stands in for its thread
         self.uploaded = []; self.upload_gate = threading.Event(); self.upload_entered = threading.Event()
         def fake_upload(srv, h, path, size, meta, emit, se):
             self.uploaded.append(path); self.upload_entered.set(); self.upload_gate.wait(5)
         for target, name, kw in ((client, "_upload_delta_file", {"side_effect": fake_upload}),
-                                 (client, "AUTH_TOKEN_FILE", {"new": self.token_file}),
+                                 (client, "CONFIG_FILE", {"new": self.token_file}),
                                  (client, "_upload_thread", {"new": None}),
                                  (client.time, "sleep", {"side_effect": lambda *_: _real_sleep(0.002)})):
             p = mock.patch.object(target, name, **kw); p.start(); self.addCleanup(p.stop)
@@ -716,7 +716,7 @@ class GuiLoop(unittest.TestCase):
 
     def setUp(self):
         self.token_file = Path(_TMP) / "auth_token.json"
-        self.token_file.write_text('{"token": "tok"}')
+        self.token_file.write_text('{"session": {"token": "tok", "remember": true}}')
         self.api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no saved-session files
         self.api.emit = self.events = _Events()
         self.api.stop_event = threading.Event()
@@ -726,7 +726,7 @@ class GuiLoop(unittest.TestCase):
         self.rounds = 0
         p = mock.patch.multiple(client, _do_backend_setup=mock.DEFAULT, apply_vram_override=mock.DEFAULT,
                                 prune_hf_cache=mock.DEFAULT, _submit_delta_background=mock.DEFAULT,
-                                AUTH_TOKEN_FILE=self.token_file)
+                                CONFIG_FILE=self.token_file)
         self.patched = p.start(); self.addCleanup(p.stop)
         self.sleep = _fast_sleep(self.api.stop_event)
         p = mock.patch.object(client.time, "sleep", side_effect=self.sleep); p.start(); self.addCleanup(p.stop)
@@ -823,7 +823,7 @@ class GuiLoop(unittest.TestCase):
         self.assertEqual(self.rounds, 1)
         self.assertIn("logged_out", self.events.names())
         self.assertIsNone(self.api.auth_token)
-        self.assertFalse(self.token_file.exists())
+        self.assertFalse(client._load_session().get("token"))
 
     def test_arch_incompatible_still_stops(self):
         def boom(*a, **k): raise client.ArchIncompatible("GPU 0 has no matching kernels")

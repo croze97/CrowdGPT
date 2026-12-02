@@ -17,13 +17,6 @@ for _var in CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES \
 done
 unset _var
 
-# NOTE: The following variables are consumed directly by client.py and are NOT
-# translated into CLI flags below:
-#   CROWDGPT_ENGRAM      - enables/disables engram training (default: 1)
-#   CROWDGPT_PASSWORD    - password for --user login
-#   CROWDGPT_TOKEN       - pre-existing bearer token
-#   CROWDGPT_ROCM_AUTOUPDATE - allows auto-update on ROCm (default: 0)
-
 if [ "$(id -u)" = "0" ]; then
     # 1. Optional NVIDIA device node creation for hosts without nvidia-container-toolkit.
     if [ "${CROWDGPT_MKNOD_NVIDIA:-0}" = "1" ] && [ -e /proc/driver/nvidia/version ]; then
@@ -85,26 +78,7 @@ esac
 
 args=(python client.py --headless)
 
-[ -n "${CROWDGPT_SERVER:-}" ] && args+=(--server "$CROWDGPT_SERVER")
-if [ -n "${CROWDGPT_BACKEND:-}" ] && [ "$CROWDGPT_BACKEND" != "auto" ]; then
-    args+=(--backend "$CROWDGPT_BACKEND")
-fi
-[ -n "${CROWDGPT_VRAM_GB:-}" ]          && args+=(--vram-gb "$CROWDGPT_VRAM_GB")
-[ -n "${CROWDGPT_ROUNDS:-}" ]           && args+=(--rounds "$CROWDGPT_ROUNDS")
-[ -n "${CROWDGPT_USER:-}" ]             && args+=(--user "$CROWDGPT_USER")
-[ "${CROWDGPT_NO_UPDATE:-1}" = "1" ]    && args+=(--no-update)
-[ "${CROWDGPT_NO_TOKENIZER:-1}" = "1" ] && args+=(--no-tokenizer)
-[ "${CROWDGPT_NO_TUI:-0}" = "1" ]       && args+=(--no-tui)
-[ "${CROWDGPT_DEBUG:-0}" = "1" ]        && args+=(--debug)
-[ "${CROWDGPT_WEB:-0}" = "1" ]          && args+=(--web --no-tui)
-
-# Fall back to anonymous training only when no token, user, or saved session exists.
-if [ -z "${CROWDGPT_TOKEN:-}" ] && [ -z "${CROWDGPT_USER:-}" ] \
-   && [ "${CROWDGPT_ANON:-1}" = "1" ] \
-   && [ ! -f "$DATA_DIR/checkpoints/auth_token.json" ]; then
-    args+=(--anon)
-fi
-
+# client.py resolves settings from config.json and the legacy environment.
 if [ -n "${CROWDGPT_EXTRA_ARGS:-}" ]; then
     # shellcheck disable=SC2206
     args+=(${CROWDGPT_EXTRA_ARGS})
