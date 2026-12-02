@@ -208,6 +208,30 @@ class RunWeb(unittest.TestCase):
         self.assertEqual(self.servers, [])
 
 
+class RunGui(unittest.TestCase):
+    def test_applies_hardware_flags_at_desktop_startup(self):
+        api = _FakeApi([])
+        api.server_url = client.DEFAULT_SERVER
+        api.no_update = False
+        api._ui_ready = threading.Event()
+        args = _parse("--server", "https://coord.example", "--rounds", "3", "--no-update",
+                      "--backend", "rocm", "--vram-gb", "0")
+        with mock.patch.multiple(client, _WEBVIEW_OK=True, _GUI_MODE=False, webview=mock.Mock(),
+                                 Api=mock.Mock(return_value=api), PywebviewSink=mock.Mock(),
+                                 _load_hw_cache=mock.Mock(), _start_stall_watchdog=mock.Mock(),
+                                 _load_client_html_template=mock.Mock(return_value=_TEMPLATE),
+                                 _create_window_safe=mock.MagicMock(), _start_ui_health_watchdog=mock.Mock(),
+                                 _start_icon_kwargs=mock.Mock(return_value={})), \
+             mock.patch.object(client.sys, "setswitchinterval"), \
+             mock.patch.object(client.sys, "platform", "linux"):
+            self.assertEqual(client.run_gui(args), 0)
+
+        self.assertEqual((api.selected_backend, api.vram_gb), ("rocm", 0.0))
+        self.assertEqual(api.server_url, client.DEFAULT_SERVER)
+        self.assertEqual(api.max_rounds, 0)
+        self.assertFalse(api.no_update)
+
+
 class OpenWebBrowser(unittest.TestCase):
     URL = "http://localhost:8765/?token=" + "t" * 32
 

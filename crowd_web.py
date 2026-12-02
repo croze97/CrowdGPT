@@ -468,6 +468,7 @@ class WebServer:
 WEB_STATE_GROUPS = {
     "login_success": "auth", "logged_out": "auth",
     "started": "train", "stopped": "train", "start_refused": "train",
+    "hardware_note": "hardware_note",
     "overlay_show": "overlay", "overlay_hide": "overlay", "overlay_progress": "overlay_progress",
     "status": "status", "stats": "stats", "cal_stats": "stats", "model_preview": "preview",
     "backends": "backends", "vram": "vram", "gpus": "gpus", "meta": "meta",

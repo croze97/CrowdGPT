@@ -110,10 +110,11 @@ class RoundCap(unittest.TestCase):
     SAFETY = 6  # a regression fails instead of looping forever
 
     def setUp(self):
-        self.api = client.Api.__new__(client.Api)
+        self.api = client.Api()
         self.api.emit = self.events = _Events()
         self.api.stop_event = threading.Event()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
+        self.api.selected_gpu = None
         self.api.selected_backend = "cpu"; self.api.vram_gb = 0.0
         self.api._check_updates_between_rounds = mock.MagicMock()
         p = mock.patch.multiple(client, _do_backend_setup=mock.DEFAULT, apply_vram_override=mock.DEFAULT,
@@ -147,6 +148,69 @@ class RoundCap(unittest.TestCase):
     def test_zero_means_no_cap(self):
         self._run()  # no max_rounds set: the class default applies
         self.assertEqual(self.rounds, self.SAFETY)
+
+    def test_hardware_changes_apply_at_next_attempt(self):
+        self.api.max_rounds = 2
+
+        def attempt(*_args):
+            if self.api.selected_backend == "cpu":
+                self.api.set_backend("cuda")
+                self.api.set_gpu(1)
+                self.api.set_vram(6.5)
+                self.assertFalse(self.api.stop_event.is_set())
+            return True
+
+        self.api._backend_file = mock.Mock()
+        self.api._vram_file = mock.Mock()
+        with mock.patch.multiple(client, _save_saved_gpu_idx=mock.DEFAULT, probe_backends_async=mock.DEFAULT), \
+             mock.patch.object(client, "run_single_round_wrapper", side_effect=attempt):
+            self.api._rs()
+        calls = self.patched["_do_backend_setup"].call_args_list
+        self.assertEqual([call.args[:2] for call in calls], [("cpu", 0.0), ("cuda", 6.5)])
+        self.assertEqual(calls[-1].kwargs["gpu_index"], 1)
+
+    def test_new_hardware_notice_survives_setup_for_previous_selection(self):
+        self.api.max_rounds = 2
+        self.api.selected_backend = "auto"
+        self.api.thread = mock.Mock()
+        self.api._backend_file = mock.Mock()
+        self.api.get_backends = mock.Mock()
+        configured = []
+        attempts = []
+
+        def setup(backend, *_args, **_kwargs):
+            configured.append(backend)
+            if backend == "auto":
+                self.api.set_backend("cpu")
+
+        def attempt(*_args):
+            notice = [data for event, data in self.events.items if event == "hardware_note"][-1]
+            attempts.append((configured[-1], notice))
+
+        self.patched["_do_backend_setup"].side_effect = setup
+        with mock.patch.object(client, "run_single_round_wrapper", side_effect=attempt):
+            self.api._rs()
+
+        self.assertEqual(attempts, [
+            ("auto", "CPU selected. Applies at the next round boundary."),
+            ("cpu", ""),
+        ])
+
+
+class HardwareLimit(unittest.TestCase):
+
+    def test_explicit_auto_ignores_legacy_cap(self):
+        with mock.patch.dict(client.os.environ, {"CROWDGPT_VRAM_GB": "3"}), \
+             mock.patch.object(client, "memory_config", {"auto_gb": 8}):
+            client.apply_vram_override(None)
+            self.assertEqual(client.memory_config["ram_gb"], 3)
+            client.apply_vram_override(0)
+            self.assertEqual(client.memory_config["ram_gb"], 8)
+
+    def test_invalid_vram_caps_are_rejected(self):
+        for value in ("-1", "nan", "inf"):
+            with self.assertRaises(ValueError):
+                client._vram_limit(value)
 
 
 class NoUpdate(unittest.TestCase):

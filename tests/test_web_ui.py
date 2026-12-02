@@ -1201,6 +1201,16 @@ class WebSinkReplay(unittest.TestCase):
         self.assertEqual(self._replay(sink, 2), snap)    # 3 and 4 are gone
         self.assertEqual(self._replay(sink, 4), snap[1:])  # nothing after 4 was lost
 
+    def test_hardware_notice_replays_latest_selection_then_clear(self):
+        sink = self._sink()
+        sink.send("hardware_note", "GPU 1 selected. Applies from the next round.")
+        sink.send("hardware_note", "CPU selected. Applies from the next round.")
+        self.assertEqual(self._replay(sink), [
+            (2, {"ev": "hardware_note", "data": "CPU selected. Applies from the next round."}),
+        ])
+        sink.send("hardware_note", "")
+        self.assertEqual(self._replay(sink), [(3, {"ev": "hardware_note", "data": ""})])
+
     def test_unknown_last_id_gets_snapshot(self):
         sink = self._sink()
         sink.send("status", "training")

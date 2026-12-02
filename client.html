@@ -141,6 +141,7 @@ button:disabled{opacity:.4;cursor:not-allowed}
 .fav-row .upd-opt{margin:0;width:auto;padding:6px 10px;text-align:center;font-size:12px;color:var(--text)}
 #fav-emoji{width:56px;text-align:center;font-size:16px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:var(--r);padding:4px;outline:none}
 #fav-preview{width:24px;height:24px;border-radius:50%}
+#hardware-note{flex-shrink:0;padding:4px clamp(12px,2vw,20px);font-size:12px;color:var(--text-dim);overflow-wrap:anywhere}
 </style><style id="user-theme"></style></head>
 <body>
 <header>
@@ -173,6 +174,7 @@ button:disabled{opacity:.4;cursor:not-allowed}
   </div>
 </header>
 <div class="web-banner" id="web-http" data-i18n="web_http" hidden></div>
+<p id="hardware-note" role="status" hidden></p>
 <main>
   <div id="view-login" class="view active">
     <div class="login-box">
@@ -342,8 +344,18 @@ else if(ev==='stopped'){_trainState='stopping';document.getElementById('btn-stop
 else if(ev==='start_refused'){_trainState='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true}
 else if(ev==='logged_out'){document.getElementById('view-dashboard').classList.remove('active');document.getElementById('view-login').classList.add('active');document.body.classList.remove('dashboard-active');document.getElementById('user-info').textContent='';window._user=null;renderFoot();_trainState='idle';statusKey='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;lossHistory.length=0;['stat-loss','stat-tps','stat-time','stat-round'].forEach(i=>document.getElementById(i).textContent='—');['stat-step-cur','stat-step-tot'].forEach(i=>document.getElementById(i).textContent='0');document.getElementById('progress-bar').style.width='0%';document.getElementById('progress-text').textContent='0%';document.getElementById('graph-last').textContent='';document.getElementById('status-event').textContent='';overlayHide();document.getElementById('login-pass').value='';document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;showAuthScreen('login');applyT();requestAnimationFrame(drawGraph)}
 else if(ev==='log'){document.getElementById('status-event').textContent=data}
-else if(ev==='backends'){const sel=document.getElementById('backend-select');sel.innerHTML='';window._currentBackend=data.current;const order=[{key:'cuda',label:'CUDA (NVIDIA)'},{key:'rocm',label:'ROCm (AMD)'},{key:'mps',label:'MPS (Apple)'},{key:'xpu',label:'XPU (Intel)'},{key:'directml',label:'DirectML (Windows)'},{key:'cpu',label:'CPU'}];order.forEach(bk=>{const opt=document.createElement('option');opt.value=bk.key;opt.textContent=bk.label;opt.disabled=!data.available[bk.key];if(bk.key===data.current)opt.selected=true;sel.appendChild(opt)});sel.disabled=false}
-else if(ev==='vram'){const vs=document.getElementById('vram-select');if(vs){const vv=String(Math.round(data.current||0));vs.value=[...vs.options].some(o=>o.value===vv)?vv:'0'}}
+else if(ev==='backends'){const sel=document.getElementById('backend-select');sel.innerHTML='';window._currentBackend=data.current;const order=[{key:'auto',label:data.preferred?'Auto ('+data.preferred.toUpperCase()+')':'Auto'},{key:'cuda',label:'CUDA (NVIDIA)'},{key:'rocm',label:'ROCm (AMD)'},{key:'mps',label:'MPS (Apple)'},{key:'xpu',label:'XPU (Intel)'},{key:'directml',label:'DirectML (Windows)'},{key:'cpu',label:'CPU'}];order.forEach(bk=>{const opt=document.createElement('option');opt.value=bk.key;opt.textContent=bk.label;opt.disabled=bk.key!=='auto'&&!data.available[bk.key];if(bk.key===data.current)opt.selected=true;sel.appendChild(opt)});sel.disabled=false}
+else if(ev==='vram'){
+    const select=document.getElementById('vram-select');
+    const value=String(data.current||0);
+    select.querySelector('[data-custom]')?.remove();
+    if(![...select.options].some(option=>option.value===value)){
+        const option=new Option(value+' GiB',value);
+        option.dataset.custom='';
+        select.add(option);
+    }
+    select.value=value;
+}
 else if(ev==='gpus'){const sel=document.getElementById('gpu-select');if(!sel)return;const gpus=(data&&data.list)||[];if(gpus.length<=1){sel.style.display='none';return}sel.style.display='';sel.innerHTML='';gpus.forEach(g=>{const opt=document.createElement('option');opt.value=String(g.idx);const warn=g.arch_ok?'':'⚠️ ';opt.textContent=`${warn}GPU ${g.idx}: ${g.name} (${g.vram_gb} GB)`;if(g.idx===data.current)opt.selected=true;if(!g.arch_ok)opt.style.color='var(--warn)';sel.appendChild(opt)})}
 else if(ev==='update_policy'){_updMode=data.mode;if(data.mode==='pending')updShowPolicy();renderFoot()}
 else if(ev==='update_available'){_updAvail=data;updShowAvail()}
@@ -363,6 +375,11 @@ else if(ev==='status'){
     } else if(_trainState === 'starting' || _trainState === 'running'){
         _trainState = 'running';
     }
+}
+else if(ev==='hardware_note'){
+    const note = document.getElementById('hardware-note');
+    note.textContent = data || '';
+    note.hidden = !data;
 }
 };
 const _pageHandleEvent=window.handleEvent;

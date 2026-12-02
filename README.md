@@ -140,6 +140,9 @@ crowdgpt --headless --rounds 5           # stop after 5 rounds
 
 To use the dashboard in a browser instead of the window, run `crowdgpt --web` (add `--no-browser` on a server, then open the printed address). See [Web UI](./DOCKER.md#5-web-ui) for the settings and remote access.
 
+Backend, GPU, and VRAM settings selected while training take effect at the next round boundary.
+A `--vram-gb 0` flag explicitly selects automatic placement.
+
 Create an account without opening the desktop app:
 
 ```bash

@@ -1298,21 +1298,11 @@ def hw_probe(refresh=False, warm=False, publish=None):
 
 
 def _publish_backends(api, data):
-    honor = os.environ.get("CROWDGPT_HONOR_SAVED_BACKEND") == "1"
-    idle = api.thread is None or not api.thread.is_alive()
-    sel = api.selected_backend
-    pref = data.get("preferred") or "cpu"
-    if not honor and idle and sel == getattr(api, "_initial_backend", sel):
-        if sel in ("", None, "auto"):
-            api.selected_backend = pref
-        elif sel == "cpu" and pref != "cpu":
-            api.selected_backend = pref
-        elif sel == "directml" and pref in ("cuda", "rocm", "mps", "xpu"):
-            api.selected_backend = pref
     api.emit('backends', {'available': data.get("available") or {"cpu": True},
+                          'preferred': data.get("preferred"),
                           'current': api.selected_backend, 'probing': False})
     gpus = data.get("gpus") or []
-    saved = _load_saved_gpu_idx()
+    saved = api.selected_gpu
     if not gpus:
         cur = 0
     elif saved is None or not any(g["idx"] == saved for g in gpus):
@@ -1693,8 +1683,8 @@ def _pick_directml_device(dml):
     except Exception: pass
     return dml.device(0)
 
-def detect_training_backend(force=None):
-    saved_gpu = _load_saved_gpu_idx()
+def detect_training_backend(force=None, *, gpu_index=...):
+    saved_gpu = _load_saved_gpu_idx() if gpu_index is ... else gpu_index
     if force and force != "auto":
         n = force.lower()
         if n == "cpu": return torch.device('cpu'), "CPU"
@@ -1814,22 +1804,29 @@ def auto_detect_vram_budget():
         memory_config.update({"ram_gb": round(usable, 2), "is_auto_detected": True})
     except Exception: pass
 
-def apply_vram_override(user_gb=0.0):
-    if "auto_gb" not in memory_config: return
-    auto = float(memory_config["auto_gb"]); cap, src = 0.0, ""
+def _vram_limit(value):
+    gb = float(value)
+    if not math.isfinite(gb) or gb < 0:
+        raise ValueError("VRAM limit must be finite and nonnegative")
+    return gb
+
+
+def _configured_vram():
+    raw = os.environ.get("CROWDGPT_VRAM_GB") or os.environ.get("CROWDBPT_VRAM_GB") or "0"
     try:
-        if user_gb and float(user_gb) > 0: cap, src = float(user_gb), "UI"
-        else:
-            v = os.environ.get("CROWDGPT_VRAM_GB", "").strip()
-            if v: src = "CROWDGPT_VRAM_GB"
-            else:
-                v = os.environ.get("CROWDBPT_VRAM_GB", "").strip()
-                if v: src = "CROWDBPT_VRAM_GB (deprecated)"
-            if v and float(v) > 0: cap = float(v)
-    except ValueError: pass
+        return _vram_limit(raw)
+    except (TypeError, ValueError):
+        log.warning("Invalid VRAM limit. Using the automatic placement budget.")
+        return 0.0
+
+
+def apply_vram_override(user_gb=None):
+    if "auto_gb" not in memory_config: return
+    auto = float(memory_config["auto_gb"])
+    cap = _configured_vram() if user_gb is None else _vram_limit(user_gb)
     new = min(auto, cap) if cap > 0 else auto
     memory_config["ram_gb"] = round(new, 2)
-    if cap > 0: memory_config["is_auto_detected"] = False
+    memory_config["is_auto_detected"] = cap == 0
 
 def has_bitsandbytes():
     """`import bitsandbytes` loads native CUDA libs and holds the GIL for
@@ -5001,9 +4998,9 @@ def _gpu_preflight(vram_gb, se, emit):
             time.sleep(1)
     return False
 
-def _do_backend_setup(selected_backend, vram_gb, emit):
+def _do_backend_setup(selected_backend, vram_gb, emit, *, gpu_index=...):
     global train_device, train_backend
-    train_device, train_backend = detect_training_backend(selected_backend)
+    train_device, train_backend = detect_training_backend(selected_backend, gpu_index=gpu_index)
     emit('meta', {'backend': train_backend}); emit('log', f"Backend: {train_backend} ({train_device})")
     auto_detect_vram_budget(); memory_config["auto_gb"] = memory_config["ram_gb"]; apply_vram_override(vram_gb)
     emit('log', f"Placement budget: {memory_config['ram_gb']:.2f} GB"); install_hard_vram_cap(train_device, SAFETY_MARGIN_GB)
@@ -5068,12 +5065,15 @@ class Api:
         except Exception: pass
         # Lazy: no accelerator probing on the UI thread. The verdict comes from a
         # child process (hw_probe) plus a disk cache, so the window paints instantly.
+        self._hardware_lock = threading.Lock()
         self.selected_backend = saved or "auto"
-        self._initial_backend = self.selected_backend
-        self._vram_file = CHECKPOINT_DIR / "selected_vram.json"; self.vram_gb = 0.0
+        self.selected_gpu = _load_saved_gpu_idx()
+        self._vram_file = CHECKPOINT_DIR / "selected_vram.json"; self.vram_gb = _configured_vram()
         try:
-            if self._vram_file.exists(): self.vram_gb = max(0.0, float(json.loads(self._vram_file.read_text()).get("vram_gb", 0) or 0))
-        except Exception: pass
+            if self._vram_file.exists():
+                self.vram_gb = _vram_limit(json.loads(self._vram_file.read_text())["vram_gb"])
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
 
     _sinks = ()  # class default: an Api built with __new__ (tests) has no sinks
     max_rounds = 0  # the web entry point sets it from --rounds; 0 = no cap
@@ -5127,10 +5127,11 @@ class Api:
         cached = _BACKEND_CACHE.get("available")
         probing = cached is None
         self.emit('backends', {'available': cached or {"cpu": True},
+                               'preferred': _BACKEND_CACHE.get("preferred"),
                                'current': self.selected_backend, 'probing': probing})
         self.emit('vram', {'current': self.vram_gb})
         gpus = _BACKEND_CACHE.get("gpus") or []
-        saved = _load_saved_gpu_idx()
+        saved = self.selected_gpu
         if not gpus:
             current = 0
         elif saved is None or not any(g["idx"] == saved for g in gpus):
@@ -5144,29 +5145,51 @@ class Api:
     def set_gpu(self, idx):
         try:
             idx = int(idx)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
-        _save_saved_gpu_idx(idx)
-        busy = self.thread is not None and self.thread.is_alive()
-        self.emit('log', f"GPU → {idx}" + (" (stopping current round; applies from the next)" if busy else ""))
+        if idx < 0:
+            return
+        with self._hardware_lock:
+            self.selected_gpu = idx
+            _save_saved_gpu_idx(idx)
+            self._hardware_changed(f"GPU {idx} selected.")
         self.get_backends()
-        if busy: self.stop_event.set()
 
     def set_vram(self, gb):
-        try: gb = max(0.0, float(gb))
-        except (TypeError, ValueError): gb = 0.0
-        self.vram_gb = gb
-        try: self._vram_file.write_text(json.dumps({"vram_gb": gb}))
-        except Exception: pass
-        apply_vram_override(gb); busy = self.thread is not None and self.thread.is_alive()
-        self.emit('log', f"VRAM limit: {'Auto' if gb <= 0 else f'{gb:g} GB'}" + (" (applies from the next round)" if busy else ""))
+        try:
+            gb = _vram_limit(gb)
+        except (TypeError, ValueError):
+            return
+        with self._hardware_lock:
+            self.vram_gb = gb
+            try:
+                self._vram_file.write_text(json.dumps({"vram_gb": gb}))
+            except OSError:
+                self.emit("log", "Could not save the VRAM limit.")
+            self._hardware_changed(f"VRAM limit {'Auto' if gb == 0 else f'{gb:g} GiB'} selected.")
+        self.get_backends()
 
     def set_backend(self, backend_name):
-        self.selected_backend = backend_name
-        try: self._backend_file.write_text(json.dumps({"backend": backend_name}))
-        except Exception: pass
+        if backend_name not in ("auto", *_HW_ORDER):
+            return
+        with self._hardware_lock:
+            self.selected_backend = backend_name
+            try:
+                self._backend_file.write_text(json.dumps({"backend": backend_name}))
+            except OSError:
+                self.emit("log", "Could not save the backend.")
+            self._hardware_changed(f"{backend_name.upper()} selected.")
         self.get_backends()
-        if self.thread and self.thread.is_alive(): self.stop_event.set()
+
+    def _hardware_changed(self, message):
+        """Publish a selection notice while holding the hardware lock."""
+        if self.thread and self.thread.is_alive():
+            message += " Applies at the next round boundary."
+        self.emit("hardware_note", message)
+        self.emit("log", message)
+
+    def _hardware_selection(self):
+        return self.selected_backend, self.selected_gpu, self.vram_gb
 
     def login(self, s, u, p, remember=False):
         self.server_url = s or self.server_url
@@ -5280,13 +5303,27 @@ class Api:
         start_tokenizer_loader()
         if _GUI_MODE and _HW_PROBE.get("data") is None:
             hw_probe(warm=True)
-        try: _do_backend_setup(self.selected_backend, self.vram_gb, self.emit)
-        except Exception as e:
-            self.emit('log', f"Error: {e}"); self.emit('status', 'idle'); return
-        round_count = 0; fails = 0
+        round_count, fails, configured = 0, 0, None
         while not self.stop_event.is_set():
-            if not _gpu_preflight(self.vram_gb, self.stop_event, self.emit): break
-            round_count += 1; apply_vram_override(self.vram_gb)
+            with self._hardware_lock:
+                requested = self._hardware_selection()
+            backend, gpu_index, vram_gb = requested
+            if requested != configured:
+                try:
+                    _do_backend_setup(backend, vram_gb, self.emit, gpu_index=gpu_index)
+                except Exception as exc:
+                    self.emit("log", f"Backend setup failed. {exc}")
+                    self.emit("status", "idle")
+                    return
+                configured = requested
+            with self._hardware_lock:
+                # A selection made during setup still needs its notice for the next round.
+                if configured == self._hardware_selection():
+                    self.emit("hardware_note", "")
+            if not _gpu_preflight(vram_gb, self.stop_event, self.emit):
+                break
+            round_count += 1
+            apply_vram_override(vram_gb)
             self.emit('log', f"{'='*40}\nStarting Round Cycle #{round_count}\n{'='*40}")
             try: run_single_round_wrapper(self.server_url, self.auth_token, self.stop_event, self.emit)
             except AuthRejected:
@@ -5967,7 +6004,7 @@ def parse_args():
     p.add_argument("--token", default=None, help="auth token (or env CROWDGPT_TOKEN)")
     p.add_argument("--anon", action="store_true", help="train without an account")
     p.add_argument("--backend", default=None, choices=["auto", "cpu", "cuda", "rocm", "mps", "xpu", "directml"])
-    p.add_argument("--vram-gb", type=float, default=0.0)
+    p.add_argument("--vram-gb", type=_vram_limit, default=None, help="placement cap in GiB (0 uses automatic placement)")
     p.add_argument("--rounds", type=int, default=0)
     p.add_argument("--no-tokenizer", action="store_true")
     p.add_argument("--no-update", action="store_true")
@@ -6115,7 +6152,7 @@ def _run_headless(args, emit, dashboard=None, control=None):
             return 2
 
     selected = args.backend if args.backend and args.backend != "auto" else None
-    if selected is None:
+    if args.backend is None:
         bf = CHECKPOINT_DIR / "selected_backend.json"
         try:
             if bf.exists():
@@ -6259,14 +6296,18 @@ def _open_web_browser(args, url):
     except webbrowser.Error: opened = False
     if not opened: log.warning(f"[web] couldn't open a browser; open {url}")
 
+def _apply_cli_hardware(api, args):
+    if args.backend: api.selected_backend = args.backend
+    if args.vram_gb is not None: api.vram_gb = args.vram_gb
+
+
 def _apply_cli_settings(api, args):
     """Server, round cap, update switch, backend and VRAM limit from the CLI. They win over the saved choices for this
     run only; an unset --backend or --vram-gb keeps the saved one."""
     api.server_url = args.server
     api.max_rounds = args.rounds if args.rounds and args.rounds > 0 else 0
     api.no_update = bool(args.no_update)
-    if args.backend: api.selected_backend = args.backend
-    if args.vram_gb > 0: api.vram_gb = args.vram_gb
+    _apply_cli_hardware(api, args)
 
 def run_web(args, stop_event=None):
     """Serve the client UI over HTTP until SIGINT/SIGTERM (or stop_event), then stop training, wait
@@ -6390,6 +6431,7 @@ def run_gui(args):
         pass
     _load_hw_cache()
     api = Api()
+    _apply_cli_hardware(api, args)
     _start_stall_watchdog()
     kwargs = {"js_api": api, "width": 1000, "height": 720, "min_size": (320, 240)}
 

@@ -526,7 +526,7 @@ class UploadHandOver(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="crowdgpt-upload-", dir=_TMP))
         self.delta = self.dir / "delta-this-round.gz"; self.delta.write_bytes(b"delta")
-        self.token_file = self.dir / "auth_token.json"; self.token_file.write_text('{"token": "tok"}')
+        self.token_file = self.dir / "auth_token.json"; self.token_file.write_text('{"token": "tok", "remember": true}')
         self.se = threading.Event(); self.emit = _Events()
         self.hb = client.HeartbeatManager(SERVER, {}, 1, self.se, self.emit)  # not started: _reject() stands in for its thread
         self.uploaded = []; self.upload_gate = threading.Event(); self.upload_entered = threading.Event()
@@ -716,8 +716,8 @@ class GuiLoop(unittest.TestCase):
 
     def setUp(self):
         self.token_file = Path(_TMP) / "auth_token.json"
-        self.token_file.write_text('{"token": "tok"}')
-        self.api = client.Api.__new__(client.Api)  # skip __init__: no backend probing, no saved-session files
+        self.token_file.write_text('{"token": "tok", "remember": true}')
+        self.api = client.Api()
         self.api.emit = self.events = _Events()
         self.api.stop_event = threading.Event()
         self.api.auth_token = "tok"; self.api.server_url = SERVER
